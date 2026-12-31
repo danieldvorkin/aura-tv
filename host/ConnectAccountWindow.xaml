@@ -1,0 +1,128 @@
+<Window x:Class="AuraTV.ConnectAccountWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="Connect Account — Aura TV"
+        Width="1040"
+        Height="780"
+        MinWidth="740"
+        MinHeight="560"
+        WindowStyle="SingleBorderWindow"
+        AllowsTransparency="False"
+        Background="#0B0D14"
+        Foreground="White"
+        ResizeMode="CanResize">
+    <Grid Background="#0B0D14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="58"/>
+            <RowDefinition Height="34"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Clean Desktop Sign-In Toolbar (Never Fullscreen, Never Trapped) -->
+        <Border Grid.Row="0"
+                Background="#131725"
+                BorderBrush="#28FFFFFF"
+                BorderThickness="0,0,0,1"
+                Padding="14,0">
+            <DockPanel LastChildFill="True">
+                <!-- Right Action Controls -->
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                    <Button x:Name="CancelBtn"
+                            Style="{StaticResource GlassButtonStyle}"
+                            Content="Cancel"
+                            IsCancel="True"
+                            Padding="14,6"
+                            FontSize="13"
+                            Margin="0,0,8,0"
+                            Click="CancelBtn_Click"/>
+                    <Button x:Name="DoneBtn"
+                            Style="{StaticResource GlassButtonStyle}"
+                            Background="#F5FFFFFF"
+                            Foreground="#08090E"
+                            BorderBrush="#FFFFFFFF"
+                            Content="✓  I'm Signed In — Save"
+                            IsEnabled="False"
+                            Padding="16,6"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            Click="DoneBtn_Click"
+                            ToolTip="Click once you have finished signing in to save this connection and return to Aura TV"/>
+                </StackPanel>
+
+                <!-- Left Browser Navigation -->
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <Button Style="{StaticResource GlassButtonStyle}"
+                            Content="‹"
+                            Padding="11,5"
+                            FontSize="15"
+                            Margin="0,0,5,0"
+                            Click="BackBtn_Click"
+                            ToolTip="Back"/>
+                    <Button Style="{StaticResource GlassButtonStyle}"
+                            Content="↻"
+                            Padding="10,5"
+                            FontSize="13"
+                            Click="ReloadBtn_Click"
+                            ToolTip="Reload"/>
+                </StackPanel>
+
+                <!-- Service Title, Status Pill & Live Domain -->
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse x:Name="ServiceDot" Width="11" Height="11" Fill="#38BDF8" Margin="0,0,10,0"/>
+                    <TextBlock x:Name="HeaderTitleText"
+                               Text="Connect Account"
+                               FontFamily="Segoe UI Variable Display, Segoe UI"
+                               FontSize="16"
+                               FontWeight="SemiBold"
+                               Foreground="#F5FFFFFF"
+                               VerticalAlignment="Center"/>
+
+                    <Border x:Name="StatusPill"
+                            Margin="12,0,0,0"
+                            Padding="10,3"
+                            CornerRadius="11"
+                            Background="#28F59E0B"
+                            BorderBrush="#66F59E0B"
+                            BorderThickness="1"
+                            VerticalAlignment="Center">
+                        <TextBlock x:Name="StatusPillText"
+                                   Text="Waiting for sign-in…"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Foreground="#FDE68A"/>
+                    </Border>
+
+                    <TextBlock x:Name="DomainText"
+                               Text=""
+                               FontSize="12"
+                               Foreground="#88FFFFFF"
+                               Margin="12,0,0,0"
+                               MaxWidth="210"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Calm Helper Banner -->
+        <Border Grid.Row="1"
+                Background="#0E121E"
+                BorderBrush="#1AFFFFFF"
+                BorderThickness="0,0,0,1"
+                Padding="16,0">
+            <TextBlock x:Name="HelperText"
+                       Text="Sign in once below (Ctrl+V and password managers supported). Aura TV will automatically detect your verified login and return you cleanly."
+                       FontFamily="Segoe UI Variable Text, Segoe UI"
+                       FontSize="12"
+                       Foreground="#B5FFFFFF"
+                       VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis"/>
+        </Border>
+
+        <!-- Embedded Persistent DRM Sign-In WebView2 -->
+        <wv2:WebView2 x:Name="ConnectWebView"
+                      Grid.Row="2"
+                      DefaultBackgroundColor="Black"/>
+    </Grid>
+</Window>

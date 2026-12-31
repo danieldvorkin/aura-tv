@@ -1,0 +1,79 @@
+<Window x:Class="AuraTV.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="Aura TV"
+        Width="1540"
+        Height="880"
+        MinWidth="960"
+        MinHeight="540"
+        Background="#08090E"
+        Foreground="White"
+        Icon="Assets/AuraTV.ico">
+    <Grid x:Name="RootHostGrid" Background="#08090E">
+        <!-- Home Launcher WebView2 (React tvOS Liquid Glass UI) -->
+        <wv2:WebView2 x:Name="HomeWebView"
+                      DefaultBackgroundColor="Black"
+                      Visibility="Visible"/>
+
+        <!-- Active Streaming WebView2 Instances Container (PlayReady + Widevine DRM Native HwndHost) -->
+        <Grid x:Name="StreamingHostGrid"
+              Background="#000000"
+              Visibility="Collapsed"/>
+
+        <!-- Branded Cold-Launch Stream Splash (eliminates dead black void while a new stream loads) -->
+        <Grid x:Name="StreamLoadingSplash" Background="#08090E" Visibility="Collapsed">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                <Border x:Name="StreamSplashBadge"
+                        Width="78"
+                        Height="78"
+                        CornerRadius="24"
+                        Background="#18FFFFFF"
+                        BorderBrush="#48FFFFFF"
+                        BorderThickness="1.5"
+                        HorizontalAlignment="Center"
+                        Margin="0,0,0,18">
+                    <Ellipse x:Name="StreamSplashDot" Width="26" Height="26" Fill="#38BDF8"/>
+                </Border>
+                <TextBlock x:Name="StreamSplashTitle"
+                           Text="Opening Service"
+                           FontFamily="Segoe UI Variable Display, Segoe UI"
+                           FontSize="34"
+                           FontWeight="SemiBold"
+                           Foreground="#F5FFFFFF"
+                           HorizontalAlignment="Center"/>
+                <TextBlock Text="Connecting via Hardware DRM Engine…"
+                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                           FontSize="15"
+                           Foreground="#8CFFFFFF"
+                           Margin="0,8,0,18"
+                           HorizontalAlignment="Center"/>
+                <ProgressBar Width="220"
+                             Height="4"
+                             IsIndeterminate="True"
+                             Foreground="#FFFFFFFF"
+                             Background="#26FFFFFF"
+                             BorderThickness="0"/>
+            </StackPanel>
+        </Grid>
+
+        <!-- Boot Splash (fades away the instant HomeWebView is ready) -->
+        <Grid x:Name="BootSplash" Background="#08090E" Visibility="Visible">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                <TextBlock Text="Aura TV"
+                           FontFamily="Segoe UI Variable Display, Segoe UI"
+                           FontSize="44"
+                           FontWeight="SemiBold"
+                           Foreground="#F5FFFFFF"
+                           HorizontalAlignment="Center"/>
+                <TextBlock x:Name="BootStatusText"
+                           Text="Initializing 4K Streaming Engine…"
+                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                           FontSize="15"
+                           Foreground="#8CFFFFFF"
+                           Margin="0,10,0,0"
+                           HorizontalAlignment="Center"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

@@ -1,0 +1,33 @@
+# Frontend dependencies & build output
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# .NET build & publish outputs
+host/bin/
+host/obj/
+host/Assets/wwwroot.zip
+release/
+
+# Binaries & archives
+*.exe
+*.zip
+*.pdb
+
+# IDE & editor files
+*.user
+*.suo
+.vs/
+.vscode/
+
+# Logs, runtime state & user profiles
+*.log
+settings.json
+WebView2Profile/
+.env
+.env.*
+
+# OS metadata
+Thumbs.db
+desktop.ini
+.DS_Store

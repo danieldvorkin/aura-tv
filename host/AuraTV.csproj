@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>AuraTV</AssemblyName>
+    <RootNamespace>AuraTV</RootNamespace>
+    <Version>1.6.0</Version>
+    <Product>Aura TV</Product>
+    <Description>Apple TV-inspired Windows 10-foot streaming hub for HDMI TVs</Description>
+    <ApplicationIcon>Assets\AuraTV.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+
+    <!-- Single-file self-contained publish defaults -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3124.44" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\AuraTV.ico" />
+    <EmbeddedResource Include="Assets\wwwroot.zip" Condition="Exists('Assets\wwwroot.zip')" LogicalName="AuraTV.wwwroot.zip" />
+  </ItemGroup>
+</Project>
