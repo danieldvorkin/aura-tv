@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppSettings,
+  MemorySnapshot,
   NavTab,
   StreamingService,
   SystemState,
@@ -26,14 +27,33 @@ import {
 } from './utils/spatialNav';
 import { TopNavBar } from './components/TopNavBar';
 import { HomeView } from './components/HomeView';
-import { UpNextView } from './components/UpNextView';
-import { SearchView } from './components/SearchView';
-import { ServicesStoreView } from './components/ServicesStoreView';
-import { SettingsTab, SettingsView } from './components/SettingsView';
-import { ControlCenter } from './components/ControlCenter';
-import { AppSwitcher } from './components/AppSwitcher';
-import { AerialScreensaver } from './components/AerialScreensaver';
-import { FirstRunSetup } from './components/FirstRunSetup';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import type { SettingsTab } from './components/SettingsView';
+
+const UpNextView = lazy(() =>
+  import('./components/UpNextView').then((m) => ({ default: m.UpNextView }))
+);
+const SearchView = lazy(() =>
+  import('./components/SearchView').then((m) => ({ default: m.SearchView }))
+);
+const ServicesStoreView = lazy(() =>
+  import('./components/ServicesStoreView').then((m) => ({ default: m.ServicesStoreView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const ControlCenter = lazy(() =>
+  import('./components/ControlCenter').then((m) => ({ default: m.ControlCenter }))
+);
+const AppSwitcher = lazy(() =>
+  import('./components/AppSwitcher').then((m) => ({ default: m.AppSwitcher }))
+);
+const AerialScreensaver = lazy(() =>
+  import('./components/AerialScreensaver').then((m) => ({ default: m.AerialScreensaver }))
+);
+const FirstRunSetup = lazy(() =>
+  import('./components/FirstRunSetup').then((m) => ({ default: m.FirstRunSetup }))
+);
 
 function computeRemainingMinutes(isoUtc?: string | null): number {
   if (!isoUtc) return 0;
@@ -61,6 +81,7 @@ export const App: React.FC = () => {
   const [pendingCustomModal, setPendingCustomModal] = useState(false);
   const [pendingEditCustomId, setPendingEditCustomId] = useState<string | null>(null);
   const [pendingSettingsSection, setPendingSettingsSection] = useState<SettingsTab | null>(null);
+  const [memoryStats, setMemoryStats] = useState<MemorySnapshot | null>(null);
   const [browserToast, setBrowserToast] = useState<string | null>(null);
   const [sleepRemainingMinutes, setSleepRemainingMinutes] = useState<number>(() =>
     computeRemainingMinutes(system.sleepTimerEndsAtUtc)
@@ -282,6 +303,9 @@ export const App: React.FC = () => {
           break;
         case 'networkState':
           setSystem((prev) => ({ ...prev, network: msg.payload }));
+          break;
+        case 'memoryState':
+          setMemoryStats(msg.payload);
           break;
         case 'streamMode':
           setIsStreaming(Boolean(msg.payload.active));
@@ -794,6 +818,31 @@ export const App: React.FC = () => {
   const dismissFirstRunRef = useRef(dismissFirstRunSetup);
   dismissFirstRunRef.current = dismissFirstRunSetup;
 
+  const requestMemoryStats = useCallback(() => {
+    if (isNativeHost()) {
+      postToHost('getMemoryStats');
+    } else {
+      setMemoryStats({
+        hostWorkingSetMb: 48.2,
+        webViewTotalMb: 196.4,
+        totalMb: 244.6,
+        webViewProcessCount: 5,
+        systemMemoryLoadPercent: 42,
+        warmSessionCount: 0,
+        suspendedSessionCount: 0,
+      });
+    }
+  }, []);
+
+  const freeMemoryNow = useCallback(() => {
+    if (isNativeHost()) {
+      postToHost('freeMemory');
+    } else {
+      showToast('Preview mode: Freed idle background sessions & compacted host RAM');
+      requestMemoryStats();
+    }
+  }, [showToast, requestMemoryStats]);
+
   const startScreensaver = useCallback((sceneId?: string) => {
     setAerialGamepadStep(null);
     setScreensaverSceneId(sceneId || null);
@@ -817,201 +866,229 @@ export const App: React.FC = () => {
       />
 
       <main ref={mainRef} className="aura-main">
-        {activeTab === 'home' && (
-          <HomeView
-            allServices={allServices}
-            settings={system.settings}
-            activeSessions={system.activeSessions}
-            cookieStatuses={cookieStatuses}
-            hasCheckedCookies={hasCheckedCookies}
-            pauseCarousel={controlCenterOpen || appSwitcherOpen || screensaverOpen || showFirstRunSetup}
-            modalCloseSignal={modalCloseSignal}
-            onLaunchService={launchService}
-            onConnectAccount={connectAccount}
-            onOpenConnectedAccounts={() => {
-              setPendingSettingsSection('accounts');
-              setActiveTab('settings');
-            }}
-            onLaunchUrl={launchUrl}
-            onResumeSession={resumeSession}
-            onUpdateSettings={updateSettings}
-            onSignOutService={signOutService}
-            onEditCustomApp={(svcId) => {
-              setPendingEditCustomId(svcId);
-              setActiveTab('services');
-            }}
-            onOpenAddCustomApp={() => {
-              setPendingCustomModal(true);
-              setActiveTab('services');
-            }}
-            onOpenUpNextAdd={(svcId) => {
-              setPendingUpNextService(svcId);
-              setActiveTab('upnext');
-            }}
-            onStartScreensaver={() => startScreensaver()}
-            onModalStateChange={setChildModalOpen}
-            onNotify={showToast}
-          />
-        )}
+        <ErrorBoundary
+          resetKey={activeTab}
+          label="Aura TV View"
+          onResetHome={activeTab === 'home' ? undefined : () => setActiveTab('home')}
+        >
+          <Suspense fallback={<div className="lazy-fallback-shell" aria-busy="true" />}>
+            {activeTab === 'home' && (
+              <HomeView
+                allServices={allServices}
+                settings={system.settings}
+                activeSessions={system.activeSessions}
+                cookieStatuses={cookieStatuses}
+                hasCheckedCookies={hasCheckedCookies}
+                pauseCarousel={controlCenterOpen || appSwitcherOpen || screensaverOpen || showFirstRunSetup}
+                modalCloseSignal={modalCloseSignal}
+                onLaunchService={launchService}
+                onConnectAccount={connectAccount}
+                onOpenConnectedAccounts={() => {
+                  setPendingSettingsSection('accounts');
+                  setActiveTab('settings');
+                }}
+                onLaunchUrl={launchUrl}
+                onResumeSession={resumeSession}
+                onUpdateSettings={updateSettings}
+                onSignOutService={signOutService}
+                onEditCustomApp={(svcId) => {
+                  setPendingEditCustomId(svcId);
+                  setActiveTab('services');
+                }}
+                onOpenAddCustomApp={() => {
+                  setPendingCustomModal(true);
+                  setActiveTab('services');
+                }}
+                onOpenUpNextAdd={(svcId) => {
+                  setPendingUpNextService(svcId);
+                  setActiveTab('upnext');
+                }}
+                onStartScreensaver={() => startScreensaver()}
+                onModalStateChange={setChildModalOpen}
+                onNotify={showToast}
+              />
+            )}
 
-        {activeTab === 'upnext' && (
-          <UpNextView
-            allServices={allServices}
-            settings={system.settings}
-            activeSessions={system.activeSessions}
-            initialAddServiceId={pendingUpNextService}
-            modalCloseSignal={modalCloseSignal}
-            onClearInitialAdd={clearPendingUpNext}
-            onLaunchService={launchService}
-            onLaunchUrl={launchUrl}
-            onResumeSession={resumeSession}
-            onUpdateSettings={updateSettings}
-            onModalStateChange={setChildModalOpen}
-          />
-        )}
+            {activeTab === 'upnext' && (
+              <UpNextView
+                allServices={allServices}
+                settings={system.settings}
+                activeSessions={system.activeSessions}
+                initialAddServiceId={pendingUpNextService}
+                modalCloseSignal={modalCloseSignal}
+                onClearInitialAdd={clearPendingUpNext}
+                onLaunchService={launchService}
+                onLaunchUrl={launchUrl}
+                onResumeSession={resumeSession}
+                onUpdateSettings={updateSettings}
+                onModalStateChange={setChildModalOpen}
+              />
+            )}
 
-        {activeTab === 'search' && (
-          <SearchView
-            allServices={allServices}
-            enabledAppIds={system.settings.enabledAppIds}
-            onLaunchService={launchService}
-            onLaunchSearch={launchSearch}
-          />
-        )}
+            {activeTab === 'search' && (
+              <SearchView
+                allServices={allServices}
+                enabledAppIds={system.settings.enabledAppIds}
+                onLaunchService={launchService}
+                onLaunchSearch={launchSearch}
+              />
+            )}
 
-        {activeTab === 'services' && (
-          <ServicesStoreView
-            allServices={allServices}
-            settings={system.settings}
-            initialOpenCustomModal={pendingCustomModal}
-            initialEditCustomId={pendingEditCustomId}
-            modalCloseSignal={modalCloseSignal}
-            onClearInitialCustomModal={clearPendingCustomModal}
-            onClearInitialEditCustom={clearPendingEditCustom}
-            onLaunchService={launchService}
-            onUpdateSettings={updateSettings}
-            onModalStateChange={setChildModalOpen}
-          />
-        )}
+            {activeTab === 'services' && (
+              <ServicesStoreView
+                allServices={allServices}
+                settings={system.settings}
+                initialOpenCustomModal={pendingCustomModal}
+                initialEditCustomId={pendingEditCustomId}
+                modalCloseSignal={modalCloseSignal}
+                onClearInitialCustomModal={clearPendingCustomModal}
+                onClearInitialEditCustom={clearPendingEditCustom}
+                onLaunchService={launchService}
+                onUpdateSettings={updateSettings}
+                onModalStateChange={setChildModalOpen}
+              />
+            )}
 
-        {activeTab === 'settings' && (
-          <SettingsView
+            {activeTab === 'settings' && (
+              <SettingsView
+                monitors={system.monitors}
+                currentMonitor={system.currentMonitor}
+                isFullscreen={system.isFullscreen}
+                audio={system.audio}
+                settings={system.settings}
+                runtime={system.runtime}
+                memoryStats={memoryStats}
+                gamepadConnected={system.gamepadConnected}
+                allServices={allServices}
+                cookieStatuses={cookieStatuses}
+                initialSection={pendingSettingsSection}
+                modalCloseSignal={modalCloseSignal}
+                onClearInitialSection={clearPendingSettingsSection}
+                onUpdateSettings={updateSettings}
+                onMoveDisplay={moveDisplay}
+                onSetFullscreen={setFullscreen}
+                onRefreshSystem={() => postToHost('refreshSystemState')}
+                onRequestMemoryStats={requestMemoryStats}
+                onFreeMemory={freeMemoryNow}
+                onSetVolume={setVolume}
+                onToggleMute={toggleMute}
+                onSelectAudioDevice={selectAudioDevice}
+                onOpenWindowsSound={() => postToHost('openWindowsSound')}
+                onSwitchProfile={switchProfile}
+                onCheckCookies={checkCookies}
+                onConnectAccount={(svc, isReconnect = false) => connectAccount(svc, false, isReconnect)}
+                onLaunchService={launchService}
+                onSignOutService={signOutService}
+                onSignOutAll={() => postToHost('signOutAll')}
+                onStartScreensaver={startScreensaver}
+                onEnterBlackout={() => postToHost('enterBlackout')}
+                onParkInTray={parkInTray}
+                onSetStartup={setStartup}
+                onOpenSetupWizard={() => setSetupWizardManualOpen(true)}
+                onOpenDrmDiagnostics={() => postToHost('openDrmDiagnostics')}
+                onExitApp={() => postToHost('exitApp')}
+                onModalStateChange={setChildModalOpen}
+                onNotify={showToast}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
+      </main>
+
+      <ErrorBoundary
+        resetKey={`${controlCenterOpen}-${appSwitcherOpen}-${screensaverOpen}-${showFirstRunSetup}`}
+        label="Aura TV Overlay"
+        overlay
+        onResetHome={() => {
+          setControlCenterOpen(false);
+          setAppSwitcherOpen(false);
+          setSwitcherGamepadSignal(null);
+          setScreensaverOpen(false);
+          setAerialGamepadStep(null);
+          setScreensaverSceneId(null);
+          setSetupWizardManualOpen(false);
+        }}
+      >
+        <Suspense fallback={null}>
+          {controlCenterOpen && (
+          <ControlCenter
             monitors={system.monitors}
             currentMonitor={system.currentMonitor}
             isFullscreen={system.isFullscreen}
             audio={system.audio}
+            network={system.network}
+            sleepRemainingMinutes={sleepRemainingMinutes}
             settings={system.settings}
-            runtime={system.runtime}
-            gamepadConnected={system.gamepadConnected}
-            allServices={allServices}
-            cookieStatuses={cookieStatuses}
-            initialSection={pendingSettingsSection}
-            modalCloseSignal={modalCloseSignal}
-            onClearInitialSection={clearPendingSettingsSection}
-            onUpdateSettings={updateSettings}
-            onMoveDisplay={moveDisplay}
-            onSetFullscreen={setFullscreen}
-            onRefreshSystem={() => postToHost('refreshSystemState')}
+            activeSessions={system.activeSessions}
+            onClose={closeControlCenter}
+            onMoveDisplay={(dev) => moveDisplay(dev, system.isFullscreen)}
+            onToggleFullscreen={() => setFullscreen(!system.isFullscreen)}
             onSetVolume={setVolume}
             onToggleMute={toggleMute}
-            onSelectAudioDevice={selectAudioDevice}
+            onSelectAudioDevice={(devId) => selectAudioDevice(devId, true)}
             onOpenWindowsSound={() => postToHost('openWindowsSound')}
             onSwitchProfile={switchProfile}
-            onCheckCookies={checkCookies}
-            onConnectAccount={(svc, isReconnect = false) => connectAccount(svc, false, isReconnect)}
-            onLaunchService={launchService}
-            onSignOutService={signOutService}
-            onSignOutAll={() => postToHost('signOutAll')}
-            onStartScreensaver={startScreensaver}
+            onManageProfiles={() => {
+              setPendingSettingsSection('accounts');
+              setActiveTab('settings');
+            }}
+            onSetSleepTimer={setSleepTimer}
+            onStartScreensaver={() => startScreensaver()}
             onEnterBlackout={() => postToHost('enterBlackout')}
             onParkInTray={parkInTray}
-            onSetStartup={setStartup}
-            onOpenSetupWizard={() => setSetupWizardManualOpen(true)}
-            onOpenDrmDiagnostics={() => postToHost('openDrmDiagnostics')}
+            onOpenSettings={() => setActiveTab('settings')}
+            onOpenAppSwitcher={openAppSwitcher}
+            onResumeSession={resumeSession}
             onExitApp={() => postToHost('exitApp')}
-            onModalStateChange={setChildModalOpen}
-            onNotify={showToast}
           />
         )}
-      </main>
 
-      {controlCenterOpen && (
-        <ControlCenter
-          monitors={system.monitors}
-          currentMonitor={system.currentMonitor}
-          isFullscreen={system.isFullscreen}
-          audio={system.audio}
-          network={system.network}
-          sleepRemainingMinutes={sleepRemainingMinutes}
-          settings={system.settings}
-          activeSessions={system.activeSessions}
-          onClose={closeControlCenter}
-          onMoveDisplay={(dev) => moveDisplay(dev, system.isFullscreen)}
-          onToggleFullscreen={() => setFullscreen(!system.isFullscreen)}
-          onSetVolume={setVolume}
-          onToggleMute={toggleMute}
-          onSelectAudioDevice={(devId) => selectAudioDevice(devId, true)}
-          onOpenWindowsSound={() => postToHost('openWindowsSound')}
-          onSwitchProfile={switchProfile}
-          onManageProfiles={() => {
-            setPendingSettingsSection('accounts');
-            setActiveTab('settings');
-          }}
-          onSetSleepTimer={setSleepTimer}
-          onStartScreensaver={() => startScreensaver()}
-          onEnterBlackout={() => postToHost('enterBlackout')}
-          onParkInTray={parkInTray}
-          onOpenSettings={() => setActiveTab('settings')}
-          onOpenAppSwitcher={openAppSwitcher}
-          onResumeSession={resumeSession}
-          onExitApp={() => postToHost('exitApp')}
-        />
-      )}
+        {appSwitcherOpen && (
+          <AppSwitcher
+            sessions={system.activeSessions}
+            allServices={allServices}
+            gamepadActionSignal={switcherGamepadSignal}
+            onResume={resumeSession}
+            onCloseSession={closeSession}
+            onDismiss={closeAppSwitcher}
+          />
+        )}
 
-      {appSwitcherOpen && (
-        <AppSwitcher
-          sessions={system.activeSessions}
-          allServices={allServices}
-          gamepadActionSignal={switcherGamepadSignal}
-          onResume={resumeSession}
-          onCloseSession={closeSession}
-          onDismiss={closeAppSwitcher}
-        />
-      )}
+        {screensaverOpen && (
+          <AerialScreensaver
+            category={system.settings.screensaverCategory}
+            initialSceneId={screensaverSceneId}
+            gamepadStepSignal={aerialGamepadStep}
+            onDismiss={dismissScreensaver}
+          />
+        )}
 
-      {screensaverOpen && (
-        <AerialScreensaver
-          category={system.settings.screensaverCategory}
-          initialSceneId={screensaverSceneId}
-          gamepadStepSignal={aerialGamepadStep}
-          onDismiss={dismissScreensaver}
-        />
-      )}
-
-      {showFirstRunSetup && (
-        <FirstRunSetup
-          monitors={system.monitors}
-          currentMonitor={system.currentMonitor}
-          audio={system.audio}
-          settings={system.settings}
-          onComplete={({ displayDeviceName, audioDeviceId, defaultStreamZoom }) => {
-            setSetupWizardManualOpen(false);
-            updateSettings((prev) => ({
-              ...prev,
-              hasCompletedSetup: true,
-              preferredAudioDeviceId: audioDeviceId || null,
-              autoSwitchAudioToTv: false,
-              defaultStreamZoom,
-              launchFullscreen: true,
-            }));
-            selectAudioDevice(audioDeviceId || '', true);
-            if (displayDeviceName) {
-              moveDisplay(displayDeviceName, true);
-            }
-          }}
-          onSkip={dismissFirstRunSetup}
-        />
-      )}
+        {showFirstRunSetup && (
+          <FirstRunSetup
+            monitors={system.monitors}
+            currentMonitor={system.currentMonitor}
+            audio={system.audio}
+            settings={system.settings}
+            onComplete={({ displayDeviceName, audioDeviceId, defaultStreamZoom }) => {
+              setSetupWizardManualOpen(false);
+              updateSettings((prev) => ({
+                ...prev,
+                hasCompletedSetup: true,
+                preferredAudioDeviceId: audioDeviceId || null,
+                autoSwitchAudioToTv: false,
+                defaultStreamZoom,
+                launchFullscreen: true,
+              }));
+              selectAudioDevice(audioDeviceId || '', true);
+              if (displayDeviceName) {
+                moveDisplay(displayDeviceName, true);
+              }
+            }}
+            onSkip={dismissFirstRunSetup}
+          />
+        )}
+        </Suspense>
+      </ErrorBoundary>
 
       {browserToast && <div className="browser-toast liquid-glass-dark">{browserToast}</div>}
     </div>

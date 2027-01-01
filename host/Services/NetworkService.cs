@@ -12,18 +12,21 @@ public sealed class NetworkStatus
 public sealed class NetworkService : IDisposable
 {
     private readonly System.Threading.Timer _debounceTimer;
-    private NetworkStatus _current;
-    private bool _disposed;
+    private readonly object _refreshLock = new();
+    private volatile NetworkStatus _current = new() { IsOnline = true, Type = "ethernet", AdapterName = "Checking…" };
+    private bool _hasInitialProbe;
+    private volatile bool _disposed;
 
     public event Action<NetworkStatus, bool>? StatusChanged; // (newStatus, availabilityFlipped)
     public NetworkStatus Current => _current;
 
     public NetworkService()
     {
-        _current = Probe();
         _debounceTimer = new System.Threading.Timer(_ => RefreshNow(), null, Timeout.Infinite, Timeout.Infinite);
         NetworkChange.NetworkAvailabilityChanged += OnNetworkEvent;
         NetworkChange.NetworkAddressChanged += OnNetworkEvent;
+        // Run initial NIC enumeration off the UI thread so MainWindow() first-paint has zero network stall
+        _ = Task.Run(RefreshNow);
     }
 
     private void OnNetworkEvent(object? sender, EventArgs e)
@@ -34,14 +37,22 @@ public sealed class NetworkService : IDisposable
 
     private void RefreshNow()
     {
-        if (_disposed) return;
-        var next = Probe();
-        bool changed = next.IsOnline != _current.IsOnline ||
-                       !string.Equals(next.Type, _current.Type, StringComparison.OrdinalIgnoreCase) ||
-                       !string.Equals(next.AdapterName, _current.AdapterName, StringComparison.OrdinalIgnoreCase);
-        bool flipped = next.IsOnline != _current.IsOnline;
-        _current = next;
-        if (changed)
+        NetworkStatus next;
+        bool changed;
+        bool flipped;
+        lock (_refreshLock)
+        {
+            if (_disposed) return;
+            next = Probe();
+            var prev = _current;
+            changed = next.IsOnline != prev.IsOnline ||
+                      !string.Equals(next.Type, prev.Type, StringComparison.OrdinalIgnoreCase) ||
+                      !string.Equals(next.AdapterName, prev.AdapterName, StringComparison.OrdinalIgnoreCase);
+            flipped = _hasInitialProbe && next.IsOnline != prev.IsOnline;
+            _hasInitialProbe = true;
+            _current = next;
+        }
+        if (changed && !_disposed)
             StatusChanged?.Invoke(next, flipped);
     }
 

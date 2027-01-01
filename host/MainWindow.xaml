@@ -73,6 +73,33 @@
                            Foreground="#8CFFFFFF"
                            Margin="0,10,0,0"
                            HorizontalAlignment="Center"/>
+                <!-- Fail-safe native recovery actions (visible ONLY if BootSplash watchdog detects a startup stall) -->
+                <StackPanel x:Name="BootRecoveryPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            Margin="0,24,0,0"
+                            Visibility="Collapsed">
+                    <Button x:Name="BootRetryBtn"
+                            Style="{StaticResource GlassButtonStyle}"
+                            Background="#F5FFFFFF"
+                            Foreground="#08090E"
+                            Content="Retry Home"
+                            FontWeight="SemiBold"
+                            Padding="16,8"
+                            Margin="0,0,10,0"
+                            Click="BootRetryBtn_Click"/>
+                    <Button Style="{StaticResource GlassButtonStyle}"
+                            Content="Reset UI Cache"
+                            Padding="16,8"
+                            Margin="0,0,10,0"
+                            Click="BootResetCacheBtn_Click"/>
+                    <Button Style="{StaticResource GlassButtonStyle}"
+                            Background="#44EF4444"
+                            BorderBrush="#88EF4444"
+                            Content="Exit Aura TV"
+                            Padding="16,8"
+                            Click="BootExitBtn_Click"/>
+                </StackPanel>
             </StackPanel>
         </Grid>
     </Grid>

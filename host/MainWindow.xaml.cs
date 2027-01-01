@@ -16,8 +16,19 @@ namespace AuraTV;
 
 public partial class MainWindow : Window
 {
-    private const int MaxWarmSessions = 4;
+    private const int MaxWarmSessions = 2;
+    private const int BackgroundSessionIdleEvictMinutes = 10;
+    private const int TrayOrBlackoutEvictMinutes = 2;
+    private const int HighSystemMemoryLoadThreshold = 88;
+    private const double HighWebViewMemoryMbThreshold = 900.0;
     private const string YoutubeTvUserAgent = "Mozilla/5.0 (PS4; Leanback Shell) Cobalt/26.lts.0-qa; compatible;";
+    private const string LeanBrowserArgs =
+        "--autoplay-policy=no-user-gesture-required " +
+        "--disable-extensions " +
+        "--disable-component-extensions-with-background-pages " +
+        "--disable-default-apps " +
+        "--disable-sync " +
+        "--disable-features=msWebOOUI,msPdfOOUI,msEdgeSidebarV2,msHubApps,msEdgeCollections,Translate";
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -53,6 +64,7 @@ public partial class MainWindow : Window
         public bool IsDisposed { get; set; }
         public CancellationTokenSource? SuspendCts { get; set; }
         public DateTime LastActivatedUtc { get; set; } = DateTime.UtcNow;
+        public DateTime LastBackgroundedUtc { get; set; } = DateTime.UtcNow;
     }
 
     private readonly SettingsStore _settings = new();
@@ -62,17 +74,29 @@ public partial class MainWindow : Window
     private readonly GamepadService _gamepad = new();
     private readonly NetworkService _network = new();
     private readonly DispatcherTimer _streamSplashFailsafe;
+    private readonly DispatcherTimer _streamLoadTimeoutTimer;
+    private readonly DispatcherTimer _bootWatchdogTimer;
+    private readonly DispatcherTimer _memoryGuardTimer;
     private readonly DispatcherTimer _edgeSummonTimer;
     private readonly DispatcherTimer _sleepTimerTick;
     private readonly Stopwatch _hotkeyClock = Stopwatch.StartNew();
+    private readonly Queue<DateTime> _envRebuildTimestamps = new();
 
+    private WebView2 _homeWebView;
     private CoreWebView2Environment? _webViewEnv;
     private OverlayWindow? _overlay;
     private TrayService? _tray;
     private HwndSource? _hwndSource;
+    private List<MonitorDescriptor>? _cachedMonitors;
     private MonitorDescriptor? _cachedCurrentMonitor;
+    private bool? _cachedStartupEnabled;
     private bool _hasUpperMonitor;
     private CancellationTokenSource? _homeSuspendCts;
+    private int _bootWatchdogTicks;
+    private bool _isRebuildingEnv;
+    private int _memoryGuardBusy;
+    private int _freeMemoryBusy;
+    private volatile uint[] _cachedOwnedWebViewPids = Array.Empty<uint>();
 
     private string _defaultUserAgent = "";
     private string _webViewVersion = "";
@@ -100,7 +124,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        HomeWebView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 8, 9, 14);
+        _homeWebView = HomeWebView;
+        _homeWebView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 8, 9, 14);
 
         // Parse --tray before initial Show() and park off-screen so silent tray startup puts ZERO opaque pixels on any display
         if (App.StartupArgs.Any(a => string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase)))
@@ -156,6 +181,28 @@ public partial class MainWindow : Window
             StreamLoadingSplash.Visibility = Visibility.Collapsed;
         };
 
+        // Fail-safe: if a streaming page stalls >18s without finishing navigation, surface controls so user is never trapped
+        _streamLoadTimeoutTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(18) };
+        _streamLoadTimeoutTimer.Tick += (_, _) =>
+        {
+            _streamLoadTimeoutTimer.Stop();
+            if (_isClosing || _isBlackout || _isParkedInTray) return;
+            StreamLoadingSplash.Visibility = Visibility.Collapsed;
+            if (GetActiveSession() is { } active)
+            {
+                _overlay?.RevealStreamBar(autoHide: false);
+                _overlay?.ShowToast($"{active.Name} is taking a while — press Reload (↻) or Aura Home");
+            }
+        };
+
+        // Fail-safe: detect a stalled Home boot splash, auto-recover ui-cache once, then expose native recovery buttons
+        _bootWatchdogTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(9) };
+        _bootWatchdogTimer.Tick += BootWatchdogTimer_Tick;
+
+        // Low-overhead 60s background idle session reaper & OS memory pressure guard
+        _memoryGuardTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+        _memoryGuardTimer.Tick += (_, _) => _ = RunMemoryGuardPassAsync();
+
         // Host-native 100ms cursor edge/corner summoner (DirectFlip-safe, works on stacked monitors, edge://, and cross-origin iframes!)
         _edgeSummonTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _edgeSummonTimer.Tick += EdgeSummonTimer_Tick;
@@ -171,11 +218,41 @@ public partial class MainWindow : Window
         AudioService.RestoreWebViewDefaultRouting(GetOwnedWebViewPids());
     }
 
+    /// <summary>
+    /// Fail-safe recovery hook called by App.DispatcherUnhandledException circuit breaker on transient UI faults.
+    /// </summary>
+    public void RecoverFromUiFault(Exception ex)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isClosing) return;
+            try
+            {
+                _streamSplashFailsafe.Stop();
+                _streamLoadTimeoutTimer.Stop();
+                StreamLoadingSplash.Visibility = Visibility.Collapsed;
+                if (_homeReady) BootSplash.Visibility = Visibility.Collapsed;
+                if (_isBlackout) ExitBlackout();
+                _overlay?.CloseControlCenter(restoreFocus: false);
+                if (IsVisible && !_isParkedInTray)
+                {
+                    DisplayService.EnsureWindowOnVisibleMonitor(this, _isFullscreen);
+                    SyncOverlayBounds();
+                }
+                _overlay?.ShowToast("Aura TV recovered from an unexpected UI error");
+                RestoreWebViewFocus();
+            }
+            catch { }
+        });
+    }
+
     public void WakeFromSecondInstance()
     {
         if (_isParkedInTray) RestoreFromTray();
         if (_isBlackout) ExitBlackout();
+        // Restore iconic/minimized state FIRST before checking monitor overlap so a minimized HDMI TV window is never teleported to Primary!
         DisplayService.BringToFront(this);
+        _cachedCurrentMonitor = DisplayService.EnsureWindowOnVisibleMonitor(this, _isFullscreen) ?? _cachedCurrentMonitor;
         RestoreWebViewFocus();
     }
 
@@ -200,6 +277,7 @@ public partial class MainWindow : Window
                 if (_isParkedInTray) RestoreFromTray();
                 EnterBlackout();
             });
+            _tray.FreeMemoryRequested += () => Dispatcher.BeginInvoke(() => _ = FreeMemoryNowAsync(showToast: true));
             _tray.ExitRequested += () => Dispatcher.BeginInvoke(Close);
         }
 
@@ -276,44 +354,52 @@ public partial class MainWindow : Window
                 return;
             }
 
-            AudioService.StartWatching(_settings.Current.PreferredAudioDeviceId);
+            // Start UI extraction, WASAPI audio watcher, and WebView2 environment creation in PARALLEL for snappy cold startup!
+            _bootWatchdogTicks = 0;
+            _bootWatchdogTimer.Start();
+
+            Task<string> uiFolderTask = Task.Run(() => WebAssetExtractor.ResolveUiFolder(App.StartupArgs));
+            Task audioWatchTask = Task.Run(() => AudioService.StartWatching(_settings.Current.PreferredAudioDeviceId));
 
             _overlay = new OverlayWindow { Owner = this };
             _overlay.DpiChanged += (_, _) => SyncOverlayBounds();
             WireOverlayEvents(_overlay);
 
-            Directory.CreateDirectory(SettingsStore.WebViewProfilePath);
-            var envOptions = new CoreWebView2EnvironmentOptions
-            {
-                AdditionalBrowserArguments = "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI",
-                EnableTrackingPrevention = false,
-                AllowSingleSignOnUsingOSPrimaryAccount = false
-            };
+            await CreateWebViewEnvironmentAsync();
+            if (_isClosing) return;
+            string uiFolder = await uiFolderTask;
+            if (_isClosing) return;
+            await InitializeHomeWebViewAsync(uiFolder);
+            if (_isClosing) return;
+            try { await audioWatchTask; } catch { }
+            if (_isClosing) return;
 
-            _webViewEnv = await CoreWebView2Environment.CreateAsync(
-                browserExecutableFolder: null,
-                userDataFolder: SettingsStore.WebViewProfilePath,
-                options: envOptions);
-
-            _webViewVersion = _webViewEnv.BrowserVersionString;
-            _webViewEnv.ProcessInfosChanged += (_, _) => Dispatcher.BeginInvoke(() =>
-            {
-                if (!_isParkedInTray && !_startParkedInTray && !_isClosing)
-                    AudioService.SyncAppOutputToProcesses(GetOwnedWebViewPids());
-            });
-
-            await InitializeHomeWebViewAsync();
             if (!_startParkedInTray && !string.IsNullOrWhiteSpace(_settings.Current.PreferredAudioDeviceId))
             {
                 ApplyAppOnlyAudioRouting();
             }
             UpdateSleepInhibitor();
+            _memoryGuardTimer.Start();
+
+            if (_settings.RecoveredFromBackup)
+                _overlay?.ShowToast("Recovered your Aura TV settings from backup");
 
             if (_startParkedInTray)
+            {
                 ParkInTray();
+            }
+            else
+            {
+                // Trim one-time WPF/startup working set pages gently after first paint settles
+                _ = Task.Delay(4500).ContinueWith(_ =>
+                {
+                    if (!_isClosing) MemoryService.TrimHostWorkingSet(aggressiveGc: false);
+                });
+            }
         }
         catch (Exception ex)
         {
+            _bootWatchdogTimer.Stop();
             try
             {
                 Directory.CreateDirectory(SettingsStore.LogsFolder);
@@ -322,12 +408,40 @@ public partial class MainWindow : Window
             }
             catch { }
             BootStatusText.Text = $"Initialization error: {ex.Message}";
-            MessageBox.Show($"Aura TV could not initialize.\n\n{ex.Message}", "Aura TV", MessageBoxButton.OK, MessageBoxImage.Error);
+            BootRecoveryPanel.Visibility = Visibility.Visible;
+            BootRetryBtn.Focus();
         }
+    }
+
+    private async Task CreateWebViewEnvironmentAsync()
+    {
+        Directory.CreateDirectory(SettingsStore.WebViewProfilePath);
+        var envOptions = new CoreWebView2EnvironmentOptions
+        {
+            AdditionalBrowserArguments = LeanBrowserArgs,
+            EnableTrackingPrevention = false,
+            AllowSingleSignOnUsingOSPrimaryAccount = false
+        };
+
+        _webViewEnv = await CoreWebView2Environment.CreateAsync(
+            browserExecutableFolder: null,
+            userDataFolder: SettingsStore.WebViewProfilePath,
+            options: envOptions);
+
+        _webViewVersion = _webViewEnv.BrowserVersionString;
+        _webViewEnv.ProcessInfosChanged += (_, _) => Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isParkedInTray && !_startParkedInTray && !_isClosing)
+                AudioService.SyncAppOutputToProcesses(GetOwnedWebViewPids());
+        });
     }
 
     private IReadOnlyCollection<uint> GetOwnedWebViewPids()
     {
+        // CoreWebView2Environment is STA-bound; background-thread crash handlers read the thread-safe PID snapshot!
+        if (!Dispatcher.CheckAccess())
+            return _cachedOwnedWebViewPids;
+
         var pids = new HashSet<uint>();
         try
         {
@@ -341,6 +455,12 @@ public partial class MainWindow : Window
             }
         }
         catch { }
+
+        if (pids.Count > 0)
+            _cachedOwnedWebViewPids = pids.ToArray();
+        else if (_cachedOwnedWebViewPids.Length > 0)
+            return _cachedOwnedWebViewPids;
+
         return pids;
     }
 
@@ -381,12 +501,12 @@ public partial class MainWindow : Window
         };
     }
 
-    private async Task InitializeHomeWebViewAsync()
+    private async Task InitializeHomeWebViewAsync(string? preResolvedUiFolder = null)
     {
         if (_webViewEnv == null) return;
 
-        await HomeWebView.EnsureCoreWebView2Async(_webViewEnv);
-        var homeCore = HomeWebView.CoreWebView2;
+        await _homeWebView.EnsureCoreWebView2Async(_webViewEnv);
+        var homeCore = _homeWebView.CoreWebView2;
         _defaultUserAgent = homeCore.Settings.UserAgent;
 
         HardenWebViewSettings(homeCore, isHome: true);
@@ -394,33 +514,52 @@ public partial class MainWindow : Window
         homeCore.WebMessageReceived += HomeCore_WebMessageReceived;
         homeCore.NavigationCompleted += (_, args) =>
         {
-            _homeReady = true;
-            Dispatcher.BeginInvoke(() => BootSplash.Visibility = Visibility.Collapsed);
-            if (!args.IsSuccess)
-                Debug.WriteLine($"Home navigation failed: {args.WebErrorStatus}");
-        };
-        homeCore.DOMContentLoaded += (_, _) =>
-        {
-            Dispatcher.BeginInvoke(() => BootSplash.Visibility = Visibility.Collapsed);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_isClosing) return;
+                if (args.IsSuccess)
+                {
+                    _homeReady = true;
+                    _bootWatchdogTimer.Stop();
+                    BootRecoveryPanel.Visibility = Visibility.Collapsed;
+                    BootSplash.Visibility = Visibility.Collapsed;
+                }
+                else if (args.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                {
+                    Debug.WriteLine($"Home navigation failed: {args.WebErrorStatus}");
+                    _bootWatchdogTimer.Stop();
+                    BootStatusText.Text = $"Aura TV Home could not load ({args.WebErrorStatus}). Choose a recovery action:";
+                    BootRecoveryPanel.Visibility = Visibility.Visible;
+                    BootSplash.Visibility = Visibility.Visible;
+                    BootRetryBtn.Focus();
+                }
+            });
         };
         homeCore.NewWindowRequested += OnNewWindowRequested;
         homeCore.ProcessFailed += (_, args) =>
         {
             Dispatcher.BeginInvoke(() =>
             {
-                if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+                if (args.ProcessFailedKind is CoreWebView2ProcessFailedKind.RenderProcessExited or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
                 {
                     _overlay?.ShowToast("Aura TV Home recovered from a graphics reset");
-                    try { HomeWebView.CoreWebView2?.Reload(); } catch { }
+                    try { _homeWebView.CoreWebView2?.Reload(); } catch { }
                 }
                 else if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
                 {
-                    _overlay?.ShowToast("WebView2 engine restarted — please reopen Aura TV if UI appears blank");
+                    _ = RebuildWebViewEnvironmentAsync();
                 }
             });
         };
 
-        string uiFolder = WebAssetExtractor.ResolveUiFolder(App.StartupArgs);
+        string uiFolder = !string.IsNullOrWhiteSpace(preResolvedUiFolder)
+            ? preResolvedUiFolder
+            : await Task.Run(() => WebAssetExtractor.ResolveUiFolder(App.StartupArgs));
+        if (_isClosing) return;
+
+        // Refresh PID cache on UI thread so emergency background crash handlers always have owned PIDs
+        GetOwnedWebViewPids();
+
         homeCore.SetVirtualHostNameToFolderMapping(
             "app.auratv.local",
             uiFolder,
@@ -430,7 +569,175 @@ public partial class MainWindow : Window
         if (!_startParkedInTray)
         {
             Activate();
-            HomeWebView.Focus();
+            _homeWebView.Focus();
+        }
+    }
+
+    private async void BootWatchdogTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_homeReady || _isClosing)
+        {
+            _bootWatchdogTimer.Stop();
+            return;
+        }
+
+        _bootWatchdogTicks++;
+        if (_bootWatchdogTicks == 1)
+        {
+            // Pause watchdog while re-extracting so tick 2 cannot overlap during slow disk I/O
+            _bootWatchdogTimer.Stop();
+            BootStatusText.Text = "Home UI slow to respond — refreshing cached UI assets…";
+            try
+            {
+                string freshFolder = await Task.Run(() => WebAssetExtractor.ResolveUiFolder(App.StartupArgs, forceReextract: true));
+                if (!_homeReady && !_isClosing && _homeWebView.CoreWebView2 != null)
+                {
+                    _homeWebView.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                        "app.auratv.local", freshFolder, CoreWebView2HostResourceAccessKind.Allow);
+                    _homeWebView.CoreWebView2.Navigate("https://app.auratv.local/index.html");
+                }
+            }
+            catch { }
+            if (!_homeReady && !_isClosing)
+                _bootWatchdogTimer.Start();
+        }
+        else
+        {
+            // Second fail-safe stage: expose native WPF recovery buttons so user is NEVER stuck on BootSplash
+            _bootWatchdogTimer.Stop();
+            BootStatusText.Text = "Aura TV Home did not finish loading. Choose a recovery action:";
+            BootRecoveryPanel.Visibility = Visibility.Visible;
+            BootRetryBtn.Focus();
+        }
+    }
+
+    private async void BootRetryBtn_Click(object sender, RoutedEventArgs e)
+    {
+        BootRecoveryPanel.Visibility = Visibility.Collapsed;
+        BootStatusText.Text = "Retrying Aura TV Home…";
+        _bootWatchdogTicks = 1;
+        _bootWatchdogTimer.Start();
+        if (_webViewEnv == null || _homeWebView.CoreWebView2 == null)
+            await RebuildWebViewEnvironmentAsync(manualReset: true, forceReextractUi: false);
+        else
+            try { _homeWebView.CoreWebView2.Navigate("https://app.auratv.local/index.html"); } catch { }
+    }
+
+    private async void BootResetCacheBtn_Click(object sender, RoutedEventArgs e)
+    {
+        BootRecoveryPanel.Visibility = Visibility.Collapsed;
+        BootStatusText.Text = "Rebuilding UI cache cleanly…";
+        await RebuildWebViewEnvironmentAsync(manualReset: true, forceReextractUi: true);
+    }
+
+    private void BootExitBtn_Click(object sender, RoutedEventArgs e) => Close();
+
+    /// <summary>
+    /// Fail-safe self-healing rebuild when WebView2's BrowserProcess crashes or exits unexpectedly.
+    /// Circuit-breaker protected (max 2 automatic rebuilds per 60 seconds; manual reset bypasses circuit breaker).
+    /// </summary>
+    private async Task RebuildWebViewEnvironmentAsync(bool manualReset = false, bool forceReextractUi = false)
+    {
+        if (_isClosing || _isRebuildingEnv) return;
+
+        if (manualReset)
+        {
+            _envRebuildTimestamps.Clear();
+        }
+        else
+        {
+            DateTime now = DateTime.UtcNow;
+            while (_envRebuildTimestamps.Count > 0 && (now - _envRebuildTimestamps.Peek()).TotalSeconds > 60)
+                _envRebuildTimestamps.Dequeue();
+            if (_envRebuildTimestamps.Count >= 2)
+            {
+                _bootWatchdogTimer.Stop();
+                BootStatusText.Text = "WebView2 engine crashed repeatedly. Try resetting UI cache or exiting.";
+                BootRecoveryPanel.Visibility = Visibility.Visible;
+                BootSplash.Visibility = Visibility.Visible;
+                BootRetryBtn.Focus();
+                return;
+            }
+            _envRebuildTimestamps.Enqueue(now);
+        }
+
+        _isRebuildingEnv = true;
+        try
+        {
+            _homeReady = false;
+            _bootWatchdogTimer.Stop();
+            CancelHomeSuspend();
+            ClearEvictedActiveStreamState();
+
+            foreach (var id in _sessions.Keys.ToList())
+                DisposeSessionInternal(id);
+            CloseAllPopups();
+            if (_activeConnectWindow is { IsClosingOrClosed: false })
+            {
+                try { _activeConnectWindow.Close(); } catch { }
+                _activeConnectWindow = null;
+            }
+
+            BootStatusText.Text = forceReextractUi ? "Rebuilding UI cache cleanly…" : "Recovering 4K Streaming Engine…";
+            BootRecoveryPanel.Visibility = Visibility.Collapsed;
+            BootSplash.Visibility = Visibility.Visible;
+
+            // Dispose the dead WebView2 control FIRST so no file locks block ForceResetUiCache!
+            int idx = RootHostGrid.Children.IndexOf(_homeWebView);
+            try
+            {
+                RootHostGrid.Children.Remove(_homeWebView);
+                _homeWebView.Dispose();
+            }
+            catch { }
+
+            if (forceReextractUi)
+                await Task.Run(WebAssetExtractor.ForceResetUiCache);
+            if (_isClosing) return;
+
+            var freshHome = new WebView2
+            {
+                DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 8, 9, 14),
+                Visibility = Visibility.Visible
+            };
+            if (idx >= 0 && idx <= RootHostGrid.Children.Count)
+                RootHostGrid.Children.Insert(idx, freshHome);
+            else
+                RootHostGrid.Children.Insert(0, freshHome);
+            _homeWebView = freshHome;
+
+            _webViewEnv = null;
+            _bootWatchdogTicks = 1;
+            _bootWatchdogTimer.Start();
+
+            await CreateWebViewEnvironmentAsync();
+            if (_isClosing) return;
+            string uiFolder = await Task.Run(() => WebAssetExtractor.ResolveUiFolder(App.StartupArgs, forceReextract: forceReextractUi));
+            if (_isClosing) return;
+            await InitializeHomeWebViewAsync(uiFolder);
+            if (_isClosing) return;
+
+            if (!_isParkedInTray && !string.IsNullOrWhiteSpace(_settings.Current.PreferredAudioDeviceId))
+                ApplyAppOnlyAudioRouting();
+
+            UpdateSleepInhibitor();
+            if (!_memoryGuardTimer.IsEnabled) _memoryGuardTimer.Start();
+
+            _overlay?.ShowToast(forceReextractUi
+                ? "Aura TV UI cache rebuilt cleanly"
+                : "Aura TV recovered from a WebView2 engine reset");
+        }
+        catch (Exception ex)
+        {
+            _bootWatchdogTimer.Stop();
+            BootStatusText.Text = $"Recovery failed: {ex.Message}";
+            BootRecoveryPanel.Visibility = Visibility.Visible;
+            BootSplash.Visibility = Visibility.Visible;
+            BootRetryBtn.Focus();
+        }
+        finally
+        {
+            _isRebuildingEnv = false;
         }
     }
 
@@ -607,9 +914,16 @@ public partial class MainWindow : Window
         return IntPtr.Zero;
     }
 
+    private List<MonitorDescriptor> GetMonitorsCached(bool forceRefresh = false)
+    {
+        if (forceRefresh || _cachedMonitors == null || _cachedMonitors.Count == 0)
+            _cachedMonitors = DisplayService.GetMonitors();
+        return _cachedMonitors;
+    }
+
     private void HandleDisplayTopologyChanged()
     {
-        var monitors = DisplayService.GetMonitors();
+        var monitors = GetMonitorsCached(forceRefresh: true);
         if (monitors.Count == 0) return;
 
         var preferred = DisplayService.FindPreferredMonitor(
@@ -636,7 +950,10 @@ public partial class MainWindow : Window
             }
         }
 
-        var active = DisplayService.GetCurrentWindowMonitor(this);
+        // Fail-safe off-screen rescue if active monitor was disconnected while windowed
+        var active = !_isParkedInTray
+            ? DisplayService.EnsureWindowOnVisibleMonitor(this, _isFullscreen)
+            : DisplayService.GetCurrentWindowMonitor(this);
         _cachedCurrentMonitor = active;
         _hasUpperMonitor = DisplayService.HasMonitorAbove(active, monitors);
         if (active != null && _isFullscreen && !_isParkedInTray)
@@ -730,7 +1047,7 @@ public partial class MainWindow : Window
             }
 
             Activate();
-            UIElement target = GetActiveSession() is { IsDisposed: false } s ? s.Control : HomeWebView;
+            UIElement target = GetActiveSession() is { IsDisposed: false } s ? s.Control : _homeWebView;
             // Clear stale WPF logical focus first so WPF invokes WebView2.OnGotKeyboardFocus -> MoveFocus(Programmatic)
             // without short-circuiting or simulating Tab onto the page's first header link!
             if (ReferenceEquals(Keyboard.FocusedElement, target))
@@ -1038,6 +1355,10 @@ public partial class MainWindow : Window
             switch (type)
             {
                 case "init":
+                    _homeReady = true;
+                    _bootWatchdogTimer.Stop();
+                    BootRecoveryPanel.Visibility = Visibility.Collapsed;
+                    BootSplash.Visibility = Visibility.Collapsed;
                     BroadcastSystemState();
                     _ = CheckCookiesForKnownServicesAsync();
                     break;
@@ -1130,6 +1451,7 @@ public partial class MainWindow : Window
                         bool startInTray = GetBool(payload, "startInTray", _settings.Current.StartInTray);
                         bool ok = StartupService.SetEnabled(enabled, startInTray);
                         _settings.Current.LaunchAtStartup = ok ? enabled : StartupService.IsEnabled();
+                        _cachedStartupEnabled = _settings.Current.LaunchAtStartup;
                         _settings.Current.StartInTray = startInTray;
                         _settings.Save();
                         _overlay?.ShowToast(_settings.Current.LaunchAtStartup
@@ -1211,7 +1533,17 @@ public partial class MainWindow : Window
                     break;
 
                 case "refreshSystemState":
+                    GetMonitorsCached(forceRefresh: true);
+                    _cachedStartupEnabled = StartupService.IsEnabled();
                     BroadcastSystemState();
+                    break;
+
+                case "getMemoryStats":
+                    _ = PushMemorySnapshotToHomeAsync();
+                    break;
+
+                case "freeMemory":
+                    await FreeMemoryNowAsync(showToast: true);
                     break;
 
                 case "checkSessionCookies":
@@ -1310,6 +1642,7 @@ public partial class MainWindow : Window
 
             if (existing.IsInitialized && existing.Control.CoreWebView2 != null)
             {
+                SetWebViewMemoryTarget(existing.Control.CoreWebView2, low: false);
                 try { if (existing.Control.CoreWebView2.IsSuspended) existing.Control.CoreWebView2.Resume(); } catch { }
                 existing.Control.CoreWebView2.IsMuted = false;
                 if (uaChanged)
@@ -1415,6 +1748,7 @@ public partial class MainWindow : Window
                 if (string.Equals(_activeAppId, session.AppId, StringComparison.OrdinalIgnoreCase))
                 {
                     _streamSplashFailsafe.Stop();
+                    _streamLoadTimeoutTimer.Stop();
                     StreamLoadingSplash.Visibility = Visibility.Collapsed;
                     _overlay?.NotifyStreamNavigationComplete();
 
@@ -1434,7 +1768,23 @@ public partial class MainWindow : Window
         {
             Dispatcher.BeginInvoke(() =>
             {
-                if (args.ProcessFailedKind is CoreWebView2ProcessFailedKind.RenderProcessExited or CoreWebView2ProcessFailedKind.BrowserProcessExited)
+                if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+                {
+                    _ = RebuildWebViewEnvironmentAsync();
+                }
+                else if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+                {
+                    if (string.Equals(_activeAppId, session.AppId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _overlay?.RevealStreamBar(autoHide: false);
+                        _overlay?.ShowToast($"{session.Name} stopped responding — press Reload (↻) or Close App");
+                    }
+                    else
+                    {
+                        CloseSession(session.AppId);
+                    }
+                }
+                else if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
                 {
                     bool wasCurrent = string.Equals(_activeAppId, session.AppId, StringComparison.OrdinalIgnoreCase);
                     CloseSession(session.AppId);
@@ -1548,6 +1898,7 @@ public partial class MainWindow : Window
         // Guard against rapid launch superseding this session with a DIFFERENT app while initializing
         if (!string.Equals(_activeAppId, session.AppId, StringComparison.OrdinalIgnoreCase))
         {
+            session.LastBackgroundedUtc = DateTime.UtcNow;
             core.IsMuted = true;
             wv.Visibility = Visibility.Collapsed;
             ScheduleSessionSuspend(session, delayMs: 2500);
@@ -1571,7 +1922,7 @@ public partial class MainWindow : Window
 
         // Notify Home UI that stream mode is active (stops idle screensaver) & schedule zero-CPU Home suspension
         SendToHome("streamMode", new { active = true });
-        HomeWebView.Visibility = Visibility.Collapsed;
+        _homeWebView.Visibility = Visibility.Collapsed;
         ScheduleHomeSuspend();
 
         StreamingHostGrid.Visibility = Visibility.Visible;
@@ -1584,10 +1935,13 @@ public partial class MainWindow : Window
             StreamLoadingSplash.Visibility = Visibility.Visible;
             _streamSplashFailsafe.Stop();
             _streamSplashFailsafe.Start();
+            _streamLoadTimeoutTimer.Stop();
+            _streamLoadTimeoutTimer.Start();
         }
         else
         {
             _streamSplashFailsafe.Stop();
+            _streamLoadTimeoutTimer.Stop();
             StreamLoadingSplash.Visibility = Visibility.Collapsed;
         }
 
@@ -1609,6 +1963,20 @@ public partial class MainWindow : Window
         session.SuspendCts = null;
     }
 
+    private static void SetWebViewMemoryTarget(CoreWebView2? core, bool low)
+    {
+        if (core == null) return;
+        // Avoid poking already-suspended WebViews when lowering memory target
+        if (low && core.IsSuspended) return;
+        try
+        {
+            core.MemoryUsageTargetLevel = low
+                ? CoreWebView2MemoryUsageTargetLevel.Low
+                : CoreWebView2MemoryUsageTargetLevel.Normal;
+        }
+        catch { }
+    }
+
     private void ScheduleSessionSuspend(StreamSession session, int delayMs = 3000)
     {
         CancelSessionSuspend(session);
@@ -1628,7 +1996,11 @@ public partial class MainWindow : Window
                     if (session.Control.Visibility == Visibility.Visible) return;
 
                     var core = session.Control.CoreWebView2;
-                    if (core == null || core.IsSuspended) return;
+                    if (core == null) return;
+
+                    // Purge V8 heaps, decoded images & GPU tile caches BEFORE suspending renderer
+                    SetWebViewMemoryTarget(core, low: true);
+                    if (core.IsSuspended) return;
 
                     bool ok = await core.TrySuspendAsync();
                     if (!ok && !token.IsCancellationRequested && !session.IsDisposed && session.Control.Visibility != Visibility.Visible)
@@ -1664,9 +2036,11 @@ public partial class MainWindow : Window
                 await Task.Delay(2200, token);
                 await Dispatcher.InvokeAsync(async () =>
                 {
-                    if (token.IsCancellationRequested || HomeWebView.Visibility == Visibility.Visible) return;
-                    var core = HomeWebView.CoreWebView2;
-                    if (core != null && !core.IsSuspended)
+                    if (token.IsCancellationRequested || _homeWebView.Visibility == Visibility.Visible) return;
+                    var core = _homeWebView.CoreWebView2;
+                    if (core == null) return;
+                    SetWebViewMemoryTarget(core, low: true);
+                    if (!core.IsSuspended)
                         await core.TrySuspendAsync();
                 });
             }
@@ -1679,16 +2053,213 @@ public partial class MainWindow : Window
         CancelHomeSuspend();
         try
         {
-            if (HomeWebView.CoreWebView2?.IsSuspended == true)
-                HomeWebView.CoreWebView2.Resume();
+            var core = _homeWebView.CoreWebView2;
+            SetWebViewMemoryTarget(core, low: false);
+            if (core?.IsSuspended == true)
+                core.Resume();
         }
         catch { }
+    }
+
+    private bool IsEvictableSession(StreamSession s)
+    {
+        if (s.IsDisposed) return false;
+        // Never touch the currently visible stream
+        if (ReferenceEquals(GetActiveSession(), s) && !_isParkedInTray && !_isBlackout)
+            return false;
+        // Respect "Auto-Pause & Mute = OFF": never throttle or kill an actively playing unmuted background stream (e.g. Spotify/YouTube)!
+        if (!_isParkedInTray && !_isBlackout && !_settings.Current.PauseBackgroundStreams &&
+            s.IsInitialized && s.Control.CoreWebView2 is { IsSuspended: false, IsMuted: false })
+            return false;
+        return true;
+    }
+
+    private void ClearEvictedActiveStreamState()
+    {
+        _activeAppId = null;
+        if (_forcedFullscreenForVideo && !_isParkedInTray && !_isBlackout && !_isClosing)
+        {
+            _forcedFullscreenForVideo = false;
+            SetFullscreen(false, persist: false);
+        }
+        _streamSplashFailsafe.Stop();
+        _streamLoadTimeoutTimer.Stop();
+        StreamLoadingSplash.Visibility = Visibility.Collapsed;
+        StreamingHostGrid.Visibility = Visibility.Collapsed;
+        _overlay?.SetStreamMode(false);
+        UpdateEdgeSummonTimerState();
+    }
+
+    private async Task RunMemoryGuardPassAsync()
+    {
+        if (_isClosing) return;
+        if (Interlocked.CompareExchange(ref _memoryGuardBusy, 1, 0) != 0) return;
+
+        try
+        {
+            DateTime now = DateTime.UtcNow;
+            int idleMinutes = (_isParkedInTray || _isBlackout)
+                ? TrayOrBlackoutEvictMinutes
+                : BackgroundSessionIdleEvictMinutes;
+
+            var expiredIds = new List<string>();
+            int evictableCount = 0;
+
+            foreach (var s in _sessions.Values)
+            {
+                if (!IsEvictableSession(s)) continue;
+
+                evictableCount++;
+                // Enforce low-memory target on idle hidden tabs (skips already-suspended tabs)
+                if (s.IsInitialized)
+                    SetWebViewMemoryTarget(s.Control.CoreWebView2, low: true);
+
+                if ((now - s.LastBackgroundedUtc).TotalMinutes >= idleMinutes)
+                    expiredIds.Add(s.AppId);
+            }
+
+            bool evictedActive = false;
+            foreach (var id in expiredIds)
+            {
+                if (string.Equals(_activeAppId, id, StringComparison.OrdinalIgnoreCase))
+                    evictedActive = true;
+                DisposeSessionInternal(id);
+            }
+
+            if (evictedActive)
+                ClearEvictedActiveStreamState();
+
+            if (expiredIds.Count > 0)
+            {
+                BroadcastSessionsOnly();
+                _ = Task.Run(() => MemoryService.TrimHostWorkingSet(aggressiveGc: false));
+                return;
+            }
+
+            // Fail-safe memory pressure guard: if OS RAM load >= 88% or Aura TV WebView2 >= 900 MB, evict idle background tabs (NEVER active/playing streams!)
+            if (evictableCount > 0)
+            {
+                var pids = GetOwnedWebViewPids();
+                var snap = await Task.Run(() => MemoryService.GetSnapshot(pids, _sessions.Count, 0));
+                if (_isClosing) return;
+
+                if (snap.SystemMemoryLoadPercent >= HighSystemMemoryLoadThreshold || snap.WebViewTotalMb >= HighWebViewMemoryMbThreshold)
+                {
+                    var bgIds = _sessions.Values
+                        .Where(IsEvictableSession)
+                        .OrderBy(s => s.LastBackgroundedUtc)
+                        .Select(s => s.AppId)
+                        .ToList();
+
+                    bool pressureEvictedActive = false;
+                    foreach (var id in bgIds)
+                    {
+                        if (string.Equals(_activeAppId, id, StringComparison.OrdinalIgnoreCase))
+                            pressureEvictedActive = true;
+                        DisposeSessionInternal(id);
+                    }
+
+                    if (pressureEvictedActive)
+                        ClearEvictedActiveStreamState();
+
+                    if (bgIds.Count > 0)
+                    {
+                        BroadcastSessionsOnly();
+                        _ = Task.Run(() => MemoryService.TrimHostWorkingSet(aggressiveGc: true));
+                    }
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _memoryGuardBusy, 0);
+        }
+    }
+
+    private async Task PushMemorySnapshotToHomeAsync()
+    {
+        if (_isClosing) return;
+        try
+        {
+            var pids = GetOwnedWebViewPids();
+            int warmCount = _sessions.Values.Count(s => !s.IsDisposed);
+            int suspendedCount = _sessions.Values.Count(s => !s.IsDisposed && s.IsInitialized && s.Control.CoreWebView2?.IsSuspended == true);
+            var snap = await Task.Run(() => MemoryService.GetSnapshot(pids, warmCount, suspendedCount));
+            if (!_isClosing)
+                SendToHome("memoryState", snap);
+        }
+        catch { }
+    }
+
+    private async Task FreeMemoryNowAsync(bool showToast)
+    {
+        if (_isClosing) return;
+        if (Interlocked.CompareExchange(ref _freeMemoryBusy, 1, 0) != 0) return;
+
+        try
+        {
+            var beforePids = GetOwnedWebViewPids();
+            var before = await Task.Run(() => MemoryService.GetSnapshot(beforePids, _sessions.Count, 0));
+            if (_isClosing) return;
+
+            // Close all evictable idle background streaming sessions (NEVER interrupts an active or playing stream!)
+            var bgIds = _sessions.Values
+                .Where(IsEvictableSession)
+                .Select(s => s.AppId)
+                .ToList();
+
+            bool evictedActive = false;
+            foreach (var id in bgIds)
+            {
+                if (string.Equals(_activeAppId, id, StringComparison.OrdinalIgnoreCase))
+                    evictedActive = true;
+                DisposeSessionInternal(id);
+            }
+
+            if (evictedActive)
+                ClearEvictedActiveStreamState();
+
+            if (_homeWebView.Visibility != Visibility.Visible)
+                SetWebViewMemoryTarget(_homeWebView.CoreWebView2, low: true);
+
+            await Task.Run(() => MemoryService.TrimHostWorkingSet(aggressiveGc: true));
+            await Task.Delay(350);
+            if (_isClosing) return;
+
+            var afterPids = GetOwnedWebViewPids();
+            int warmCount = _sessions.Values.Count(s => !s.IsDisposed);
+            int suspCount = _sessions.Values.Count(s => !s.IsDisposed && s.IsInitialized && s.Control.CoreWebView2?.IsSuspended == true);
+            var after = await Task.Run(() => MemoryService.GetSnapshot(afterPids, warmCount, suspCount));
+            if (_isClosing) return;
+
+            BroadcastSessionsOnly();
+            SendToHome("memoryState", after);
+
+            if (showToast && !_isBlackout && !_isParkedInTray)
+            {
+                double saved = Math.Max(0, Math.Round(before.TotalMb - after.TotalMb, 0));
+                string closedNote = bgIds.Count > 0 ? $" · closed {bgIds.Count} idle {(bgIds.Count == 1 ? "app" : "apps")}" : "";
+                string msg = saved >= 5
+                    ? $"Memory optimized: freed ~{saved:0} MB ({after.TotalMb:0} MB active{closedNote})"
+                    : $"Memory optimized ({after.TotalMb:0} MB active{closedNote})";
+                _overlay?.ShowToast(msg);
+            }
+        }
+        catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _freeMemoryBusy, 0);
+        }
     }
 
     private async Task BackgroundActiveStreamAsync(bool forcePause)
     {
         var s = GetActiveSession();
-        if (s is not { IsInitialized: true, IsDisposed: false } || s.Control.CoreWebView2 == null) return;
+        if (s == null || s.IsDisposed) return;
+
+        s.LastBackgroundedUtc = DateTime.UtcNow;
+        if (!s.IsInitialized || s.Control.CoreWebView2 == null) return;
 
         bool shouldPause = forcePause || _settings.Current.PauseBackgroundStreams;
         if (shouldPause)
@@ -1720,6 +2291,7 @@ public partial class MainWindow : Window
         CancelSessionSuspend(session);
         if (session.IsInitialized && session.Control.CoreWebView2 != null)
         {
+            SetWebViewMemoryTarget(session.Control.CoreWebView2, low: false);
             try { if (session.Control.CoreWebView2.IsSuspended) session.Control.CoreWebView2.Resume(); } catch { }
             session.Control.CoreWebView2.IsMuted = false;
             if (session.QualityPrefDirty)
@@ -1733,6 +2305,8 @@ public partial class MainWindow : Window
     private void ReturnToHome()
     {
         var leaving = GetActiveSession();
+        if (leaving != null && !leaving.IsDisposed)
+            leaving.LastBackgroundedUtc = DateTime.UtcNow;
 
         // Mute, exit fullscreen, and switch UI synchronously FIRST for 0ms perceived lag
         if (leaving is { IsInitialized: true, IsDisposed: false } && _settings.Current.PauseBackgroundStreams)
@@ -1754,6 +2328,7 @@ public partial class MainWindow : Window
 
         _activeAppId = null;
         _streamSplashFailsafe.Stop();
+        _streamLoadTimeoutTimer.Stop();
         StreamLoadingSplash.Visibility = Visibility.Collapsed;
         StreamingHostGrid.Visibility = Visibility.Collapsed;
         foreach (var s in _sessions.Values)
@@ -1763,13 +2338,13 @@ public partial class MainWindow : Window
             ScheduleSessionSuspend(leaving);
 
         ResumeHomeIfSuspended();
-        HomeWebView.Visibility = Visibility.Visible;
+        _homeWebView.Visibility = Visibility.Visible;
         _overlay?.SetStreamMode(false);
         UpdateEdgeSummonTimerState();
 
         SendToHome("streamMode", new { active = false });
         Activate();
-        HomeWebView.Focus();
+        _homeWebView.Focus();
         BroadcastSystemState();
         _ = CheckCookiesForKnownServicesAsync();
     }
@@ -2151,6 +2726,9 @@ public partial class MainWindow : Window
     private async void EnterBlackout()
     {
         _isBlackout = true;
+        _streamSplashFailsafe.Stop();
+        _streamLoadTimeoutTimer.Stop();
+        StreamLoadingSplash.Visibility = Visibility.Collapsed;
         UpdateEdgeSummonTimerState();
         // Suppress idle Aerial Screensaver behind OLED Blackout Curtain
         SendToHome("streamMode", new { active = true });
@@ -2159,6 +2737,7 @@ public partial class MainWindow : Window
 
         if (GetActiveSession() is { IsInitialized: true, IsDisposed: false } s)
         {
+            s.LastBackgroundedUtc = DateTime.UtcNow;
             s.Control.Visibility = Visibility.Collapsed;
             ScheduleSessionSuspend(s, delayMs: 800);
         }
@@ -2177,6 +2756,7 @@ public partial class MainWindow : Window
         if (GetActiveSession() is { IsInitialized: true, IsDisposed: false } s)
         {
             CancelSessionSuspend(s);
+            SetWebViewMemoryTarget(s.Control.CoreWebView2, low: false);
             try { if (s.Control.CoreWebView2?.IsSuspended == true) s.Control.CoreWebView2.Resume(); } catch { }
             s.Control.Visibility = Visibility.Visible;
             if (s.Control.CoreWebView2 != null) s.Control.CoreWebView2.IsMuted = false;
@@ -2184,7 +2764,12 @@ public partial class MainWindow : Window
         }
         else
         {
+            // Defensively clear stream host & resume Home in case Memory Guard evicted the stream during blackout!
+            ClearEvictedActiveStreamState();
+            ResumeHomeIfSuspended();
+            _homeWebView.Visibility = Visibility.Visible;
             SendToHome("streamMode", new { active = false });
+            BroadcastSystemState();
         }
 
         UpdateEdgeSummonTimerState();
@@ -2196,6 +2781,9 @@ public partial class MainWindow : Window
         if (_isParkedInTray) return;
         _isParkedInTray = true;
         _startParkedInTray = false;
+        _streamSplashFailsafe.Stop();
+        _streamLoadTimeoutTimer.Stop();
+        StreamLoadingSplash.Visibility = Visibility.Collapsed;
         UpdateEdgeSummonTimerState();
 
         // Cancel pending sleep timer when parked quietly in tray
@@ -2210,12 +2798,14 @@ public partial class MainWindow : Window
         await BackgroundActiveStreamAsync(forcePause: true);
         if (!_isParkedInTray) return; // User already woke during await!
 
+        DateTime bgUtc = DateTime.UtcNow;
         foreach (var s in _sessions.Values)
         {
+            s.LastBackgroundedUtc = bgUtc;
             s.Control.Visibility = Visibility.Collapsed;
             if (s.IsInitialized && !s.IsDisposed) ScheduleSessionSuspend(s, delayMs: 600);
         }
-        HomeWebView.Visibility = Visibility.Collapsed;
+        _homeWebView.Visibility = Visibility.Collapsed;
         ScheduleHomeSuspend();
 
         _overlay?.Hide();
@@ -2225,6 +2815,12 @@ public partial class MainWindow : Window
 
         // Restore msedgewebview2.exe default route while Aura TV is parked in tray (global audio stays untouched)
         AudioService.RestoreWebViewDefaultRouting(GetOwnedWebViewPids());
+
+        // Trim host working set shortly after entering tray so parked footprint stays minimal
+        _ = Task.Delay(1500).ContinueWith(_ =>
+        {
+            if (_isParkedInTray && !_isClosing) MemoryService.TrimHostWorkingSet(aggressiveGc: true);
+        });
 
         _tray?.UpdateTooltip("Aura TV (Parked in Tray — click to open on TV)");
     }
@@ -2242,7 +2838,7 @@ public partial class MainWindow : Window
         if (_needsTrayDisplayPlacement)
         {
             _needsTrayDisplayPlacement = false;
-            var allMonitors = DisplayService.GetMonitors();
+            var allMonitors = GetMonitorsCached(forceRefresh: true);
             _cachedCurrentMonitor = DisplayService.MoveWindowToDisplay(
                 this,
                 _pendingTrayTargetDev,
@@ -2253,12 +2849,14 @@ public partial class MainWindow : Window
         }
         Show();
         DisplayService.BringToFront(this);
+        _cachedCurrentMonitor = DisplayService.EnsureWindowOnVisibleMonitor(this, _isFullscreen) ?? _cachedCurrentMonitor;
 
         if (GetActiveSession() is { IsDisposed: false } s)
         {
             CancelSessionSuspend(s);
             if (s.IsInitialized && s.Control.CoreWebView2 != null)
             {
+                SetWebViewMemoryTarget(s.Control.CoreWebView2, low: false);
                 try { if (s.Control.CoreWebView2.IsSuspended) s.Control.CoreWebView2.Resume(); } catch { }
                 s.Control.CoreWebView2.IsMuted = false;
                 if (s.QualityPrefDirty) _ = SyncSessionQualityPrefAsync(s);
@@ -2268,9 +2866,12 @@ public partial class MainWindow : Window
         }
         else
         {
+            // Defensively clear stream host & resume Home in case Memory Guard / Free Memory evicted the stream while parked!
+            ClearEvictedActiveStreamState();
             ResumeHomeIfSuspended();
-            HomeWebView.Visibility = Visibility.Visible;
-            HomeWebView.Focus();
+            _homeWebView.Visibility = Visibility.Visible;
+            SendToHome("streamMode", new { active = false });
+            _homeWebView.Focus();
         }
 
         UpdateSleepInhibitor();
@@ -2595,10 +3196,11 @@ public partial class MainWindow : Window
 
     private async Task CheckCookiesForKnownServicesAsync()
     {
-        if (HomeWebView.CoreWebView2 == null) return;
+        var homeCore = _homeWebView.CoreWebView2;
+        if (homeCore == null) return;
         try
         {
-            var allCookies = await HomeWebView.CoreWebView2.CookieManager.GetCookiesAsync("");
+            var allCookies = await homeCore.CookieManager.GetCookiesAsync("");
             var ids = AccountAuthVerifier.KnownServiceIds.Concat(_settings.Current.CustomApps.Select(c => c.Id)).Distinct(StringComparer.OrdinalIgnoreCase);
             var statuses = AccountAuthVerifier.EvaluateConnectedStatuses(allCookies, _settings.Current.ConnectedAccountsUtc, ids);
             SendToHome("cookieStatuses", statuses);
@@ -2608,7 +3210,8 @@ public partial class MainWindow : Window
 
     private async Task CheckAndBroadcastCookieStatusesAsync(JsonElement payload)
     {
-        if (HomeWebView.CoreWebView2 == null) return;
+        var homeCore = _homeWebView.CoreWebView2;
+        if (homeCore == null) return;
         try
         {
             var requestedIds = new List<string>();
@@ -2623,7 +3226,7 @@ public partial class MainWindow : Window
                 }
             }
 
-            var allCookies = await HomeWebView.CoreWebView2.CookieManager.GetCookiesAsync("");
+            var allCookies = await homeCore.CookieManager.GetCookiesAsync("");
             var statuses = AccountAuthVerifier.EvaluateConnectedStatuses(allCookies, _settings.Current.ConnectedAccountsUtc, requestedIds);
             SendToHome("cookieStatuses", statuses);
         }
@@ -2663,7 +3266,8 @@ public partial class MainWindow : Window
             await Task.Delay(150); // Allow closing renderer to finish flushing LevelDB/SQLite before wiping storage
         }
 
-        if (HomeWebView.CoreWebView2 != null)
+        var homeCore = _homeWebView.CoreWebView2;
+        if (homeCore != null)
         {
             try
             {
@@ -2684,7 +3288,7 @@ public partial class MainWindow : Window
                         originsToClear.Add($"https://www.{d}");
                 }
 
-                var cm = HomeWebView.CoreWebView2.CookieManager;
+                var cm = homeCore.CookieManager;
                 var allCookies = await cm.GetCookiesAsync("");
                 foreach (var c in allCookies)
                 {
@@ -2707,7 +3311,7 @@ public partial class MainWindow : Window
                             origin,
                             storageTypes = "cookies,local_storage,indexeddb,cache_storage,service_workers"
                         });
-                        await HomeWebView.CoreWebView2.CallDevToolsProtocolMethodAsync("Storage.clearDataForOrigin", cdpArgs);
+                        await homeCore.CallDevToolsProtocolMethodAsync("Storage.clearDataForOrigin", cdpArgs);
                     }
                     catch { }
                 }
@@ -2730,9 +3334,10 @@ public partial class MainWindow : Window
 
         try
         {
-            if (HomeWebView.CoreWebView2 != null)
+            var homeCore = _homeWebView.CoreWebView2;
+            if (homeCore != null)
             {
-                await HomeWebView.CoreWebView2.Profile.ClearBrowsingDataAsync(
+                await homeCore.Profile.ClearBrowsingDataAsync(
                     CoreWebView2BrowsingDataKinds.Cookies |
                     CoreWebView2BrowsingDataKinds.LocalStorage |
                     CoreWebView2BrowsingDataKinds.IndexedDb |
@@ -2742,7 +3347,7 @@ public partial class MainWindow : Window
         }
         catch
         {
-            try { HomeWebView.CoreWebView2?.CookieManager.DeleteAllCookies(); } catch { }
+            try { _homeWebView.CoreWebView2?.CookieManager.DeleteAllCookies(); } catch { }
         }
 
         ReturnToHome();
@@ -2770,12 +3375,13 @@ public partial class MainWindow : Window
 
     private void BroadcastSystemState()
     {
-        var monitors = DisplayService.GetMonitors();
-        var currentMon = DisplayService.GetCurrentWindowMonitor(this);
+        var monitors = GetMonitorsCached();
+        var currentMon = DisplayService.GetCurrentWindowMonitor(this, monitors);
         _cachedCurrentMonitor = currentMon;
         _hasUpperMonitor = DisplayService.HasMonitorAbove(currentMon, monitors);
         var audio = AudioService.GetState(includeDevices: true);
-        _settings.Current.LaunchAtStartup = StartupService.IsEnabled();
+        _cachedStartupEnabled ??= StartupService.IsEnabled();
+        _settings.Current.LaunchAtStartup = _cachedStartupEnabled.Value;
 
         var v = Assembly.GetExecutingAssembly().GetName().Version;
         string appVer = v != null ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.6.0";
@@ -2806,12 +3412,12 @@ public partial class MainWindow : Window
 
     private void SendToHome(string type, object payload)
     {
-        if (!_homeReady && HomeWebView.CoreWebView2 == null) return;
+        if (!_homeReady && _homeWebView.CoreWebView2 == null) return;
         Dispatcher.BeginInvoke(() =>
         {
             try
             {
-                var core = HomeWebView.CoreWebView2;
+                var core = _homeWebView.CoreWebView2;
                 // Do not wake suspended HomeWebView while user is watching a movie
                 if (core == null || core.IsSuspended) return;
                 string json = JsonSerializer.Serialize(new { type, payload }, JsonOpts);
@@ -2825,6 +3431,9 @@ public partial class MainWindow : Window
     {
         _isClosing = true;
         _streamSplashFailsafe.Stop();
+        _streamLoadTimeoutTimer.Stop();
+        _bootWatchdogTimer.Stop();
+        _memoryGuardTimer.Stop();
         _edgeSummonTimer.Stop();
         _sleepTimerTick.Stop();
         CancelHomeSuspend();
@@ -2849,7 +3458,7 @@ public partial class MainWindow : Window
 
         try { _hwndSource?.RemoveHook(WndProcHook); } catch { }
         try { _overlay?.Close(); } catch { }
-        try { HomeWebView.Dispose(); } catch { }
+        try { _homeWebView.Dispose(); } catch { }
     }
 
     private static string GetStr(JsonElement el, string prop, string fallback) =>

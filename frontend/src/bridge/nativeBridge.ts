@@ -1,4 +1,4 @@
-import { ActiveSessionSummary, AppSettings, AudioState, NetworkStatus, SystemState } from '../types';
+import { ActiveSessionSummary, AppSettings, AudioState, MemorySnapshot, NetworkStatus, SystemState } from '../types';
 import { DEFAULT_SETTINGS } from '../data/catalog';
 
 declare global {
@@ -17,6 +17,7 @@ export type HostEventMessage =
   | { type: 'systemState'; payload: SystemState }
   | { type: 'audioState'; payload: AudioState }
   | { type: 'networkState'; payload: NetworkStatus }
+  | { type: 'memoryState'; payload: MemorySnapshot }
   | { type: 'streamMode'; payload: { active: boolean } }
   | { type: 'activeSessions'; payload: ActiveSessionSummary[] }
   | { type: 'cookieStatuses'; payload: Record<string, boolean> }

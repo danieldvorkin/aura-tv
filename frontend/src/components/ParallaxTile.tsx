@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, EyeOff, Pin, PinOff } from 'lucide-react';
 import { StreamingService } from '../types';
 import { ServiceArtwork } from './ServiceArtwork';
@@ -19,7 +19,26 @@ interface Props {
   onHide?: (serviceId: string) => void;
 }
 
-export const ParallaxTile: React.FC<Props> = ({
+const applyTiltVars = (
+  el: HTMLElement | null,
+  rx: number,
+  ry: number,
+  px: number,
+  py: number,
+  mx: number,
+  my: number
+) => {
+  if (!el) return;
+  const s = el.style;
+  s.setProperty('--rx', `${rx.toFixed(2)}deg`);
+  s.setProperty('--ry', `${ry.toFixed(2)}deg`);
+  s.setProperty('--px', px.toFixed(3));
+  s.setProperty('--py', py.toFixed(3));
+  s.setProperty('--mx', `${mx.toFixed(1)}%`);
+  s.setProperty('--my', `${my.toFixed(1)}%`);
+};
+
+const ParallaxTileInner: React.FC<Props> = ({
   service,
   isPinned,
   isRunning,
@@ -34,46 +53,132 @@ export const ParallaxTile: React.FC<Props> = ({
   onHide,
 }) => {
   const tileRef = useRef<HTMLButtonElement | null>(null);
-  const [tilt, setTilt] = useState({ rx: 0, ry: 0, px: 0, py: 0, mx: 50, my: 18 });
+  const rectRef = useRef<DOMRect | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const pendingTiltRef = useRef<{ rx: number; ry: number; px: number; py: number; mx: number; my: number } | null>(null);
+  const hoveredRef = useRef(false);
+  const kbFocusedRef = useRef(false);
+
   const [hovered, setHovered] = useState(false);
   const [kbFocused, setKbFocused] = useState(false);
 
   const isActive = hovered || kbFocused;
 
+  const baseTileStyle = useMemo(
+    () =>
+      ({
+        background: service.tileBg,
+        '--glow': service.glowColor,
+      }) as React.CSSProperties,
+    [service.tileBg, service.glowColor]
+  );
+
+  const ambientStyle = useMemo(
+    () => ({
+      background: `radial-gradient(circle at 50% 18%, color-mix(in srgb, ${service.glowColor} 26%, transparent) 0%, transparent 72%)`,
+    }),
+    [service.glowColor]
+  );
+
+  useEffect(() => {
+    if (!hovered) return;
+    const invalidateRect = () => {
+      rectRef.current = null;
+    };
+    window.addEventListener('scroll', invalidateRect, { passive: true, capture: true });
+    window.addEventListener('resize', invalidateRect, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', invalidateRect, true);
+      window.removeEventListener('resize', invalidateRect);
+    };
+  }, [hovered]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, []);
+
+  const cancelPendingTilt = () => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    pendingTiltRef.current = null;
+  };
+
   const handleMouseMove = (e: React.MouseEvent<HTMLButtonElement>) => {
     const el = tileRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
+    let rect = rectRef.current;
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      rect = el.getBoundingClientRect();
+      rectRef.current = rect;
+    }
+    if (rect.width <= 0 || rect.height <= 0) return;
+
     const x = (e.clientX - rect.left) / rect.width;
     const y = (e.clientY - rect.top) / rect.height;
     const px = Math.max(-1, Math.min(1, (x - 0.5) * 2));
     const py = Math.max(-1, Math.min(1, (y - 0.5) * 2));
     const ry = px * 9;
     const rx = -py * 7.5;
-    setTilt({ rx, ry, px, py, mx: x * 100, my: y * 100 });
+    const mx = Math.max(0, Math.min(100, x * 100));
+    const my = Math.max(0, Math.min(100, y * 100));
+    pendingTiltRef.current = { rx, ry, px, py, mx, my };
+
+    if (rafRef.current === null) {
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = null;
+        const next = pendingTiltRef.current;
+        if (next && tileRef.current) {
+          applyTiltVars(tileRef.current, next.rx, next.ry, next.px, next.py, next.mx, next.my);
+        }
+      });
+    }
   };
 
   const handleMouseEnter = () => {
-    if (!isActive) playFocusTick();
+    if (!hoveredRef.current && !kbFocusedRef.current) playFocusTick();
+    hoveredRef.current = true;
     setHovered(true);
-    setTilt((t) => ({ ...t, rx: 3, ry: 0, px: 0, py: -0.25, mx: 50, my: 16 }));
+    const el = tileRef.current;
+    if (el) {
+      rectRef.current = el.getBoundingClientRect();
+      applyTiltVars(el, 3, 0, 0, -0.25, 50, 16);
+    }
     onFocusService?.(service);
   };
 
   const handleMouseLeave = () => {
+    hoveredRef.current = false;
+    rectRef.current = null;
+    cancelPendingTilt();
     setHovered(false);
-    if (!kbFocused) setTilt({ rx: 0, ry: 0, px: 0, py: 0, mx: 50, my: 18 });
+    if (kbFocusedRef.current) {
+      applyTiltVars(tileRef.current, 3, 0, 0, -0.25, 50, 16);
+    } else {
+      applyTiltVars(tileRef.current, 0, 0, 0, 0, 50, 18);
+    }
   };
 
   const handleFocus = () => {
+    kbFocusedRef.current = true;
     setKbFocused(true);
-    setTilt({ rx: 3, ry: 0, px: 0, py: -0.25, mx: 50, my: 16 });
+    applyTiltVars(tileRef.current, 3, 0, 0, -0.25, 50, 16);
     onFocusService?.(service);
   };
 
   const handleBlur = () => {
+    kbFocusedRef.current = false;
     setKbFocused(false);
-    if (!hovered) setTilt({ rx: 0, ry: 0, px: 0, py: 0, mx: 50, my: 18 });
+    if (!hoveredRef.current) {
+      cancelPendingTilt();
+      applyTiltVars(tileRef.current, 0, 0, 0, 0, 50, 18);
+    }
   };
 
   const openContextMenuAt = (x: number, y: number) => {
@@ -106,18 +211,7 @@ export const ParallaxTile: React.FC<Props> = ({
         className="tv-tile focusable"
         data-nav="tile"
         data-service-id={service.id}
-        style={
-          {
-            background: service.tileBg,
-            '--rx': `${tilt.rx.toFixed(2)}deg`,
-            '--ry': `${tilt.ry.toFixed(2)}deg`,
-            '--px': tilt.px.toFixed(3),
-            '--py': tilt.py.toFixed(3),
-            '--mx': `${tilt.mx.toFixed(1)}%`,
-            '--my': `${tilt.my.toFixed(1)}%`,
-            '--glow': service.glowColor,
-          } as React.CSSProperties
-        }
+        style={baseTileStyle}
         onMouseMove={handleMouseMove}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
@@ -129,12 +223,7 @@ export const ParallaxTile: React.FC<Props> = ({
           if (!editMode) onLaunch(service);
         }}
       >
-        <div
-          className="tv-tile-ambient"
-          style={{
-            background: `radial-gradient(circle at 50% 18%, color-mix(in srgb, ${service.glowColor} 26%, transparent) 0%, transparent 72%)`,
-          }}
-        />
+        <div className="tv-tile-ambient" style={ambientStyle} />
 
         <div className="tv-tile-logo">
           <ServiceArtwork service={service} youtubeTvMode={youtubeTvMode} />
@@ -213,3 +302,5 @@ export const ParallaxTile: React.FC<Props> = ({
     </div>
   );
 };
+
+export const ParallaxTile = React.memo(ParallaxTileInner);

@@ -128,7 +128,10 @@ public sealed class SettingsStore
 
     public static string WebViewProfilePath => Path.Combine(DataRoot, "WebView2Profile");
     public static string SettingsFilePath => Path.Combine(DataRoot, "settings.json");
+    public static string SettingsBackupPath => Path.Combine(DataRoot, "settings.json.bak");
     public static string LogsFolder => Path.Combine(DataRoot, "logs");
+
+    public bool RecoveredFromBackup { get; private set; }
 
     public AppSettings Current { get; private set; } = new();
 
@@ -142,54 +145,83 @@ public sealed class SettingsStore
     {
         lock (_ioLock)
         {
+            RecoveredFromBackup = false;
             if (!File.Exists(SettingsFilePath))
             {
+                // Fail-safe: recover from last-known-good backup if settings.json vanished mid-crash/power loss
+                if (TryLoadFromFile(SettingsBackupPath, out var fromBak, out int bakCatalogVer))
+                {
+                    Current = fromBak;
+                    RecoveredFromBackup = true;
+                    SaveInternal();
+                    return;
+                }
+
                 Current = Normalize(new AppSettings());
-                Save();
+                SaveInternal();
                 return;
             }
 
-            // Retry briefly for transient antivirus or concurrent file lock
-            for (int attempt = 0; attempt < 3; attempt++)
+            if (TryLoadFromFile(SettingsFilePath, out var loaded, out int loadedCatalogVer))
             {
-                try
-                {
-                    string json = File.ReadAllText(SettingsFilePath);
-                    var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOpts);
-                    if (loaded != null)
-                    {
-                        int loadedCatalogVer = loaded.CatalogVersion;
-                        Current = Normalize(loaded);
-                        if (Current.CatalogVersion != loadedCatalogVer)
-                            SaveInternal();
-                        return;
-                    }
-                    break;
-                }
-                catch (IOException) when (attempt < 2)
-                {
-                    Thread.Sleep(80 * (attempt + 1));
-                }
-                catch (JsonException)
-                {
-                    // Preserve corrupted settings file before resetting to defaults
-                    try
-                    {
-                        string backup = $"{SettingsFilePath}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}.bak";
-                        File.Copy(SettingsFilePath, backup, overwrite: true);
-                    }
-                    catch { }
-                    break;
-                }
-                catch
-                {
-                    break;
-                }
+                Current = loaded;
+                if (Current.CatalogVersion != loadedCatalogVer || !File.Exists(SettingsBackupPath))
+                    SaveInternal();
+                return;
+            }
+
+            // Preserve corrupted settings file before attempting last-known-good backup recovery
+            try
+            {
+                string backup = $"{SettingsFilePath}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}.bak";
+                File.Copy(SettingsFilePath, backup, overwrite: true);
+            }
+            catch { }
+
+            if (TryLoadFromFile(SettingsBackupPath, out var recovered, out _))
+            {
+                Current = recovered;
+                RecoveredFromBackup = true;
+                SaveInternal();
+                return;
             }
 
             Current = Normalize(new AppSettings());
-            Save();
+            SaveInternal();
         }
+    }
+
+    private static bool TryLoadFromFile(string path, out AppSettings settings, out int originalCatalogVersion)
+    {
+        settings = null!;
+        originalCatalogVersion = 0;
+        if (!File.Exists(path)) return false;
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                string json = File.ReadAllText(path);
+                if (string.IsNullOrWhiteSpace(json)) return false;
+                var parsed = JsonSerializer.Deserialize<AppSettings>(json, JsonOpts);
+                if (parsed != null)
+                {
+                    originalCatalogVersion = parsed.CatalogVersion;
+                    settings = Normalize(parsed);
+                    return true;
+                }
+                return false;
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                Thread.Sleep(60 * (attempt + 1));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        return false;
     }
 
     public void ReplaceAndSave(AppSettings next)
@@ -334,6 +366,7 @@ public sealed class SettingsStore
                 try
                 {
                     File.Move(tmp, SettingsFilePath, overwrite: true);
+                    WriteBackupBestEffort(bytes);
                     return;
                 }
                 catch (IOException) when (attempt < 2)
@@ -345,6 +378,24 @@ public sealed class SettingsStore
         catch
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
+    }
+
+    private static void WriteBackupBestEffort(byte[] bytes)
+    {
+        string tmpBak = $"{SettingsBackupPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tmpBak, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmpBak, SettingsBackupPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpBak)) File.Delete(tmpBak); } catch { }
         }
     }
 

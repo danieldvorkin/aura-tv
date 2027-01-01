@@ -246,18 +246,26 @@ export const HomeView: React.FC<Props> = ({
   );
 
   // Seamless account gating (waits for initial cookieStatuses so connected apps never flash/detour on cold start!)
-  const handleSmartLaunch = (service: StreamingService) => {
-    if (
-      hasCheckedCookies &&
-      service.requiresSignIn &&
-      !cookieStatuses[service.id] &&
-      !runningSet.has(service.id)
-    ) {
-      onConnectAccount(service, true, false);
-      return;
-    }
-    onLaunchService(service);
-  };
+  const handleSmartLaunch = useCallback(
+    (service: StreamingService) => {
+      if (
+        hasCheckedCookies &&
+        service.requiresSignIn &&
+        !cookieStatuses[service.id] &&
+        !runningSet.has(service.id)
+      ) {
+        onConnectAccount(service, true, false);
+        return;
+      }
+      onLaunchService(service);
+    },
+    [hasCheckedCookies, cookieStatuses, runningSet, onConnectAccount, onLaunchService]
+  );
+
+  const handleFocusService = useCallback((service: StreamingService) => {
+    lastManualFocusRef.current = Date.now();
+    setFocusedServiceId(service.id);
+  }, []);
 
   const cycleHero = (dir: -1 | 1) => {
     if (pinnedServices.length === 0) return;
@@ -267,7 +275,7 @@ export const HomeView: React.FC<Props> = ({
     setFocusedServiceId(pinnedServices[nextIdx].id);
   };
 
-  const restoreTileFocusAfterMutation = (removedId: string, preferredList: StreamingService[]) => {
+  const restoreTileFocusAfterMutation = useCallback((removedId: string, preferredList: StreamingService[]) => {
     const idx = preferredList.findIndex((s) => s.id === removedId);
     const fallback = preferredList[idx + 1] || preferredList[idx - 1];
     window.requestAnimationFrame(() => {
@@ -280,72 +288,84 @@ export const HomeView: React.FC<Props> = ({
       }
       focusFirstInScope('.tvos-top-dock [data-nav="tile"]');
     });
-  };
+  }, []);
 
-  const togglePin = (serviceId: string) => {
-    const currentPinnedIds = pinnedServices.map((s) => s.id);
-    const isCurrentlyInDock = currentPinnedIds.includes(serviceId);
+  const togglePin = useCallback(
+    (serviceId: string) => {
+      const currentPinnedIds = pinnedServices.map((s) => s.id);
+      const isCurrentlyInDock = currentPinnedIds.includes(serviceId);
 
-    if (isCurrentlyInDock && currentPinnedIds.length <= 1) {
+      if (isCurrentlyInDock && currentPinnedIds.length <= 1) {
+        playBackSound();
+        onNotify?.('Keep at least one service pinned in your Top Dock');
+        return;
+      }
+
+      playSelectSound();
+      onUpdateSettings((prev) => {
+        const nextPinned = isCurrentlyInDock
+          ? currentPinnedIds.filter((id) => id !== serviceId)
+          : [...currentPinnedIds.slice(0, 5), serviceId];
+        return { ...prev, pinnedAppIds: nextPinned };
+      });
+
+      if (isCurrentlyInDock) {
+        restoreTileFocusAfterMutation(serviceId, pinnedServices);
+      }
+    },
+    [pinnedServices, onNotify, onUpdateSettings, restoreTileFocusAfterMutation]
+  );
+
+  const movePinnedOrder = useCallback(
+    (serviceId: string, dir: -1 | 1) => {
+      const list = pinnedServices.map((s) => s.id);
+      const idx = list.indexOf(serviceId);
+      if (idx === -1) return;
+      const nextIdx = idx + dir;
+      if (nextIdx < 0 || nextIdx >= list.length) return;
+      [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
+      playSelectSound();
+      onUpdateSettings((prev) => ({ ...prev, pinnedAppIds: list }));
+    },
+    [pinnedServices, onUpdateSettings]
+  );
+
+  const hideService = useCallback(
+    (serviceId: string) => {
+      if (enabledServices.length <= 1) {
+        playBackSound();
+        onNotify?.('Keep at least one streaming service on Home');
+        return;
+      }
       playBackSound();
-      onNotify?.('Keep at least one service pinned in your Top Dock');
-      return;
-    }
+      const isPinned = pinnedServices.some((p) => p.id === serviceId);
+      onUpdateSettings((prev) => ({
+        ...prev,
+        pinnedAppIds: prev.pinnedAppIds.filter((id) => id !== serviceId),
+        enabledAppIds: prev.enabledAppIds.filter((id) => id !== serviceId),
+      }));
+      restoreTileFocusAfterMutation(serviceId, isPinned ? pinnedServices : gridServices);
+    },
+    [enabledServices.length, pinnedServices, gridServices, onNotify, onUpdateSettings, restoreTileFocusAfterMutation]
+  );
 
-    playSelectSound();
-    onUpdateSettings((prev) => {
-      const nextPinned = isCurrentlyInDock
-        ? currentPinnedIds.filter((id) => id !== serviceId)
-        : [...currentPinnedIds.slice(0, 5), serviceId];
-      return { ...prev, pinnedAppIds: nextPinned };
-    });
-
-    if (isCurrentlyInDock) {
-      restoreTileFocusAfterMutation(serviceId, pinnedServices);
-    }
-  };
-
-  const movePinnedOrder = (serviceId: string, dir: -1 | 1) => {
-    const list = pinnedServices.map((s) => s.id);
-    const idx = list.indexOf(serviceId);
-    if (idx === -1) return;
-    const nextIdx = idx + dir;
-    if (nextIdx < 0 || nextIdx >= list.length) return;
-    [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
-    playSelectSound();
-    onUpdateSettings((prev) => ({ ...prev, pinnedAppIds: list }));
-  };
-
-  const hideService = (serviceId: string) => {
-    if (enabledServices.length <= 1) {
-      playBackSound();
-      onNotify?.('Keep at least one streaming service on Home');
-      return;
-    }
-    playBackSound();
-    const isPinned = pinnedServices.some((p) => p.id === serviceId);
-    onUpdateSettings((prev) => ({
-      ...prev,
-      pinnedAppIds: prev.pinnedAppIds.filter((id) => id !== serviceId),
-      enabledAppIds: prev.enabledAppIds.filter((id) => id !== serviceId),
-    }));
-    restoreTileFocusAfterMutation(serviceId, isPinned ? pinnedServices : gridServices);
-  };
-
-  const openTileContextMenu = (
-    service: StreamingService,
-    clientX: number,
-    clientY: number,
-    triggerEl: HTMLElement | null
-  ) => {
-    playSelectSound();
-    const rootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-    const estWidth = rootFontPx * 18.5;
-    const estHeight = rootFontPx * 25;
-    const x = Math.max(16, Math.min(window.innerWidth - estWidth - 16, clientX));
-    const y = Math.max(16, Math.min(window.innerHeight - estHeight - 16, clientY));
-    setTileMenu({ serviceId: service.id, x, y, triggerEl });
-  };
+  const openTileContextMenu = useCallback(
+    (
+      service: StreamingService,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null
+    ) => {
+      playSelectSound();
+      const rootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const estWidth = rootFontPx * 18.5;
+      const estHeight = rootFontPx * 25;
+      const x = Math.max(16, Math.min(window.innerWidth - estWidth - 16, clientX));
+      const y = Math.max(16, Math.min(window.innerHeight - estHeight - 16, clientY));
+      setTileMenu({ serviceId: service.id, x, y, triggerEl });
+    },
+    []
+  );
 
   const adjustServiceZoom = (serviceId: string, delta: number, reset = false) => {
     playSelectSound();
@@ -575,10 +595,7 @@ export const HomeView: React.FC<Props> = ({
                   editMode={editMode}
                   youtubeTvMode={settings.youtubeTvMode}
                   onLaunch={handleSmartLaunch}
-                  onFocusService={(s) => {
-                    lastManualFocusRef.current = Date.now();
-                    setFocusedServiceId(s.id);
-                  }}
+                  onFocusService={handleFocusService}
                   onContextMenuService={openTileContextMenu}
                   onTogglePin={togglePin}
                   onMoveOrder={movePinnedOrder}
@@ -697,10 +714,7 @@ export const HomeView: React.FC<Props> = ({
                 editMode={editMode}
                 youtubeTvMode={settings.youtubeTvMode}
                 onLaunch={handleSmartLaunch}
-                onFocusService={(s) => {
-                  lastManualFocusRef.current = Date.now();
-                  setFocusedServiceId(s.id);
-                }}
+                onFocusService={handleFocusService}
                 onContextMenuService={openTileContextMenu}
                 onTogglePin={togglePin}
                 onHide={hideService}
