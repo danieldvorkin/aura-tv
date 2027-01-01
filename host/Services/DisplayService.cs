@@ -132,9 +132,11 @@ public static class DisplayService
         return null;
     }
 
-    public static MonitorDescriptor? GetCurrentWindowMonitor(Window window)
+    public static MonitorDescriptor? GetCurrentWindowMonitor(Window window) =>
+        GetCurrentWindowMonitor(window, GetMonitors());
+
+    public static MonitorDescriptor? GetCurrentWindowMonitor(Window window, List<MonitorDescriptor> monitors)
     {
-        var monitors = GetMonitors();
         if (monitors.Count == 0) return null;
 
         var hwnd = new WindowInteropHelper(window).Handle;
@@ -300,6 +302,51 @@ public static class DisplayService
     }
 
     /// <summary>
+    /// Fail-safe off-screen rescue: verifies that a non-minimized window intersects at least one live monitor
+    /// by >= 120x80 physical pixels (picking the monitor with the largest overlap area); if stranded after
+    /// an HDMI disconnect/topology change, snaps it cleanly onto a visible display.
+    /// </summary>
+    public static MonitorDescriptor? EnsureWindowOnVisibleMonitor(Window window, bool isFullscreen)
+    {
+        var monitors = GetMonitors();
+        if (monitors.Count == 0) return null;
+
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+            return monitors.FirstOrDefault(m => m.IsPrimary) ?? monitors[0];
+
+        // Never treat a minimized window (-32000, -32000) as stranded off-screen!
+        if (IsIconic(hwnd) || window.WindowState == WindowState.Minimized)
+            return GetCurrentWindowMonitor(window, monitors);
+
+        if (!GetWindowRect(hwnd, out var rc))
+            return monitors.FirstOrDefault(m => m.IsPrimary) ?? monitors[0];
+
+        MonitorDescriptor? bestMonitor = null;
+        long bestOverlapArea = 0;
+        foreach (var m in monitors)
+        {
+            int overlapW = Math.Min(rc.Right, m.X + m.Width) - Math.Max(rc.Left, m.X);
+            int overlapH = Math.Min(rc.Bottom, m.Y + m.Height) - Math.Max(rc.Top, m.Y);
+            if (overlapW >= 120 && overlapH >= 80)
+            {
+                long area = (long)overlapW * overlapH;
+                if (area > bestOverlapArea)
+                {
+                    bestOverlapArea = area;
+                    bestMonitor = m;
+                }
+            }
+        }
+
+        if (bestMonitor != null)
+            return bestMonitor;
+
+        var safeMon = monitors.FirstOrDefault(m => m.IsPrimary) ?? monitors[0];
+        return MoveWindowToDisplay(window, safeMon.DeviceName, isFullscreen, safeMon.MonitorDevicePath, safeMon.FriendlyName);
+    }
+
+    /// <summary>
     /// Toggles Win32 WS_EX_NOACTIVATE on a transparent overlay window so showing or clicking
     /// non-modal stream bars and escape pills can NEVER steal keyboard focus from WebView2 video players.
     /// </summary>
@@ -437,6 +484,7 @@ public static class DisplayService
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)] private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);

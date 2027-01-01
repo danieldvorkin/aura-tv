@@ -7,7 +7,7 @@ interface Props {
   youtubeTvMode?: boolean;
 }
 
-export const ServiceArtwork: React.FC<Props> = ({ service, compact = false, youtubeTvMode = false }) => {
+const ServiceArtworkInner: React.FC<Props> = ({ service, compact = false, youtubeTvMode = false }) => {
   const uid = useId().replace(/:/g, '');
 
   switch (service.id) {
@@ -954,3 +954,5 @@ export const ServiceArtwork: React.FC<Props> = ({ service, compact = false, yout
       );
   }
 };
+
+export const ServiceArtwork = React.memo(ServiceArtworkInner);

@@ -23,10 +23,12 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   AppSettings,
   AudioState,
+  MemorySnapshot,
   MonitorDescriptor,
   ProfileEntry,
   RuntimeInfo,
@@ -46,6 +48,7 @@ interface Props {
   audio: AudioState;
   settings: AppSettings;
   runtime: RuntimeInfo;
+  memoryStats: MemorySnapshot | null;
   gamepadConnected: boolean;
   allServices: StreamingService[];
   cookieStatuses: Record<string, boolean>;
@@ -56,6 +59,8 @@ interface Props {
   onMoveDisplay: (deviceName: string, fullscreen: boolean) => void;
   onSetFullscreen: (fs: boolean) => void;
   onRefreshSystem: () => void;
+  onRequestMemoryStats: () => void;
+  onFreeMemory: () => void;
   onSetVolume: (vol: number) => void;
   onToggleMute: () => void;
   onSelectAudioDevice: (deviceId: string, rememberPreferred?: boolean) => void;
@@ -119,6 +124,7 @@ export const SettingsView: React.FC<Props> = ({
   audio,
   settings,
   runtime,
+  memoryStats,
   gamepadConnected,
   allServices,
   cookieStatuses,
@@ -129,6 +135,8 @@ export const SettingsView: React.FC<Props> = ({
   onMoveDisplay,
   onSetFullscreen,
   onRefreshSystem,
+  onRequestMemoryStats,
+  onFreeMemory,
   onSetVolume,
   onToggleMute,
   onSelectAudioDevice,
@@ -195,6 +203,14 @@ export const SettingsView: React.FC<Props> = ({
       onCheckCookies();
     }
   }, [section, onCheckCookies]);
+
+  // Live memory footprint polling whenever System & DRM tab is open (zero cost when closed)
+  useEffect(() => {
+    if (section !== 'system') return;
+    onRequestMemoryStats();
+    const id = window.setInterval(onRequestMemoryStats, 10000);
+    return () => window.clearInterval(id);
+  }, [section, onRequestMemoryStats]);
 
   // Live hardware 4K / PlayReady SL3000 / codec readiness probe whenever System & DRM tab opens
   useEffect(() => {
@@ -1246,6 +1262,27 @@ export const SettingsView: React.FC<Props> = ({
             </div>
 
             <div className="settings-group">
+              <div className="settings-row">
+                <div>
+                  <strong>Memory Footprint &amp; Guard</strong>
+                  <span>
+                    {memoryStats
+                      ? `Host: ${memoryStats.hostWorkingSetMb.toFixed(0)} MB · WebView2 (${memoryStats.webViewProcessCount} procs): ${memoryStats.webViewTotalMb.toFixed(0)} MB · Total: ${memoryStats.totalMb.toFixed(0)} MB · Warm Tabs: ${memoryStats.warmSessionCount} (${memoryStats.suspendedSessionCount} suspended) · System RAM: ${memoryStats.systemMemoryLoadPercent}%`
+                      : 'Measuring Aura TV host & WebView2 memory usage…'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="glass-pill-btn focusable"
+                  onClick={() => {
+                    playSelectSound();
+                    onFreeMemory();
+                  }}
+                >
+                  <Zap size={16} />
+                  <span>Free Memory Now</span>
+                </button>
+              </div>
               <div className="settings-row">
                 <div>
                   <strong>PlayReady SL3000 (4K Hardware DRM)</strong>

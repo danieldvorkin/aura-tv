@@ -29,6 +29,7 @@ public sealed class TrayService : IDisposable
     private const uint CMD_NEXT_DISPLAY = 1002;
     private const uint CMD_BLACKOUT = 1003;
     private const uint CMD_EXIT = 1004;
+    private const uint CMD_FREE_MEMORY = 1005;
 
     private readonly IntPtr _hwnd;
     private readonly uint _taskbarCreatedMsg;
@@ -40,6 +41,7 @@ public sealed class TrayService : IDisposable
     public event Action? OpenRequested;
     public event Action? CycleDisplayRequested;
     public event Action? BlackoutRequested;
+    public event Action? FreeMemoryRequested;
     public event Action? ExitRequested;
 
     public TrayService(IntPtr ownerHwnd)
@@ -128,6 +130,7 @@ public sealed class TrayService : IDisposable
             AppendMenu(menu, MF_STRING, CMD_OPEN, "Open Aura TV");
             AppendMenu(menu, MF_STRING, CMD_NEXT_DISPLAY, "Switch TV / Display");
             AppendMenu(menu, MF_STRING, CMD_BLACKOUT, "OLED TV Sleep");
+            AppendMenu(menu, MF_STRING, CMD_FREE_MEMORY, "Free Memory Now");
             AppendMenu(menu, MF_SEPARATOR, 0, "");
             AppendMenu(menu, MF_STRING, CMD_EXIT, "Exit Aura TV");
 
@@ -141,6 +144,7 @@ public sealed class TrayService : IDisposable
                 case CMD_OPEN: OpenRequested?.Invoke(); break;
                 case CMD_NEXT_DISPLAY: CycleDisplayRequested?.Invoke(); break;
                 case CMD_BLACKOUT: BlackoutRequested?.Invoke(); break;
+                case CMD_FREE_MEMORY: FreeMemoryRequested?.Invoke(); break;
                 case CMD_EXIT: ExitRequested?.Invoke(); break;
             }
         }

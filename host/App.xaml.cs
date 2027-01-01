@@ -87,18 +87,43 @@ public partial class App : Application
         catch { }
     }
 
+    private const long MaxCrashLogBytes = 512 * 1024;
+    private static readonly object CrashLogLock = new();
+    private readonly Queue<DateTime> _recentUiFaults = new();
+    private readonly object _faultLock = new();
+
     private void InstallCrashHandlers()
     {
         DispatcherUnhandledException += (_, args) =>
         {
             LogCrash("DispatcherUnhandledException", args.Exception);
-            SleepService.SetKeepAwake(false);
+
+            // Circuit breaker: recover cleanly from isolated UI faults, but let crash storms exit safely
+            bool allowRecovery;
+            lock (_faultLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                while (_recentUiFaults.Count > 0 && (now - _recentUiFaults.Peek()).TotalSeconds > 10)
+                    _recentUiFaults.Dequeue();
+                _recentUiFaults.Enqueue(now);
+                allowRecovery = _recentUiFaults.Count < 3;
+            }
+
+            if (allowRecovery && _mainWindow != null)
+            {
+                args.Handled = true;
+                try { _mainWindow.RecoverFromUiFault(args.Exception); } catch { }
+            }
+            else
+            {
+                EmergencyReleaseSystemState();
+            }
         };
 
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
             LogCrash("AppDomainUnhandledException", args.ExceptionObject as Exception);
-            SleepService.SetKeepAwake(false);
+            EmergencyReleaseSystemState();
         };
 
         TaskScheduler.UnobservedTaskException += (_, args) =>
@@ -108,14 +133,29 @@ public partial class App : Application
         };
     }
 
+    private void EmergencyReleaseSystemState()
+    {
+        try { SleepService.SetKeepAwake(false); } catch { }
+        try { _mainWindow?.PrepareForSystemShutdown(); } catch { }
+        try { AudioService.Shutdown(); } catch { }
+    }
+
     private static void LogCrash(string source, Exception? ex)
     {
         try
         {
-            Directory.CreateDirectory(SettingsStore.LogsFolder);
-            string path = Path.Combine(SettingsStore.LogsFolder, "crash.log");
-            string entry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {source}: {ex}\r\n\r\n";
-            File.AppendAllText(path, entry);
+            lock (CrashLogLock)
+            {
+                Directory.CreateDirectory(SettingsStore.LogsFolder);
+                string path = Path.Combine(SettingsStore.LogsFolder, "crash.log");
+                if (File.Exists(path) && new FileInfo(path).Length >= MaxCrashLogBytes)
+                {
+                    string prev = Path.Combine(SettingsStore.LogsFolder, "crash.prev.log");
+                    try { File.Move(path, prev, overwrite: true); } catch { }
+                }
+                string entry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {source}: {ex}\r\n\r\n";
+                File.AppendAllText(path, entry);
+            }
         }
         catch { }
     }

@@ -2,6 +2,11 @@ import { playFocusTick } from './sounds';
 
 export type SpatialDirection = 'Up' | 'Down' | 'Left' | 'Right';
 
+interface FocusCandidate {
+  el: HTMLElement;
+  rect: DOMRect;
+}
+
 /**
  * Toggles .nav-spatial on <html> so Xbox/XInput gamepad & keyboard focus rings are ALWAYS visible
  * (even when Chromium suppresses :focus-visible on programmatic el.focus() from postMessage).
@@ -18,23 +23,29 @@ function getActiveScopeRoot(): ParentNode {
   return document;
 }
 
-function isVisible(el: HTMLElement): boolean {
-  if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') return false;
+function measureVisibleRect(el: HTMLElement): DOMRect | null {
+  if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') return null;
   const rect = el.getBoundingClientRect();
-  return rect.width > 4 && rect.height > 4;
+  return rect.width > 4 && rect.height > 4 ? rect : null;
 }
 
-function getFocusableCandidates(scopeRoot: ParentNode): HTMLElement[] {
-  return Array.from(scopeRoot.querySelectorAll<HTMLElement>('.focusable')).filter(
-    (el) => !el.hasAttribute('disabled') && isVisible(el)
-  );
+function getFocusableCandidates(scopeRoot: ParentNode): FocusCandidate[] {
+  const nodes = scopeRoot.querySelectorAll<HTMLElement>('.focusable');
+  const results: FocusCandidate[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    if (el.hasAttribute('disabled')) continue;
+    const rect = measureVisibleRect(el);
+    if (rect) results.push({ el, rect });
+  }
+  return results;
 }
 
 export function focusFirstInScope(preferredSelector?: string): boolean {
   const scope = getActiveScopeRoot();
   if (preferredSelector) {
     const preferred = scope.querySelector<HTMLElement>(preferredSelector);
-    if (preferred && !preferred.hasAttribute('disabled') && isVisible(preferred)) {
+    if (preferred && !preferred.hasAttribute('disabled') && measureVisibleRect(preferred)) {
       preferred.focus({ preventScroll: true });
       preferred.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       return true;
@@ -42,7 +53,7 @@ export function focusFirstInScope(preferredSelector?: string): boolean {
   }
   const candidates = getFocusableCandidates(scope);
   if (candidates.length === 0) return false;
-  const first = candidates.find((c) => c.dataset.nav === 'tile') || candidates[0];
+  const first = (candidates.find((c) => c.el.dataset.nav === 'tile') || candidates[0]).el;
   first.focus({ preventScroll: true });
   first.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   return true;
@@ -56,15 +67,17 @@ export function moveSpatialFocus(dir: SpatialDirection): boolean {
   if (candidates.length === 0) return false;
 
   const active = document.activeElement as HTMLElement | null;
-  if (!active || !candidates.includes(active)) {
+  const activeCand = active ? candidates.find((c) => c.el === active) : undefined;
+
+  if (!active || !activeCand) {
     // If activeElement is inside the scope (e.g. a text input), still navigate directionally from its rect
     const anchorRect =
-      active && (scope === document || (scope as HTMLElement).contains(active)) && isVisible(active)
-        ? active.getBoundingClientRect()
+      active && (scope === document || (scope as HTMLElement).contains(active))
+        ? measureVisibleRect(active)
         : null;
 
     if (!anchorRect) {
-      const first = candidates.find((c) => c.dataset.nav === 'tile') || candidates[0];
+      const first = (candidates.find((c) => c.el.dataset.nav === 'tile') || candidates[0]).el;
       first.focus({ preventScroll: true });
       first.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       playFocusTick();
@@ -81,8 +94,7 @@ export function moveSpatialFocus(dir: SpatialDirection): boolean {
     return false;
   }
 
-  const cur = active.getBoundingClientRect();
-  const best = pickWithRegionPriority(scope, cur, candidates, active, dir);
+  const best = pickWithRegionPriority(scope, activeCand.rect, candidates, active, dir);
 
   if (best) {
     best.focus({ preventScroll: true });
@@ -101,12 +113,12 @@ export function moveSpatialFocus(dir: SpatialDirection): boolean {
 function pickWithRegionPriority(
   scope: ParentNode,
   cur: DOMRect,
-  candidates: HTMLElement[],
+  candidates: FocusCandidate[],
   active: HTMLElement | null,
   dir: SpatialDirection
 ): HTMLElement | null {
   if (scope === document && dir === 'Up' && active?.closest('.aura-main')) {
-    const mainCandidates = candidates.filter((el) => Boolean(el.closest('.aura-main')));
+    const mainCandidates = candidates.filter((c) => Boolean(c.el.closest('.aura-main')));
     const inMainBest = pickNearest(cur, mainCandidates, active, dir);
     if (inMainBest) return inMainBest;
   }
@@ -115,7 +127,7 @@ function pickWithRegionPriority(
 
 function pickNearest(
   cur: DOMRect,
-  candidates: HTMLElement[],
+  candidates: FocusCandidate[],
   active: HTMLElement | null,
   dir: SpatialDirection
 ): HTMLElement | null {
@@ -125,9 +137,9 @@ function pickNearest(
   let best: HTMLElement | null = null;
   let bestScore = Number.POSITIVE_INFINITY;
 
-  for (const el of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const { el, rect: r } = candidates[i];
     if (el === active) continue;
-    const r = el.getBoundingClientRect();
     const tx = r.left + r.width / 2;
     const ty = r.top + r.height / 2;
     const dx = tx - cx;

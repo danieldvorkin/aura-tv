@@ -121,6 +121,16 @@ export interface RuntimeInfo {
   drmEngine: string;
 }
 
+export interface MemorySnapshot {
+  hostWorkingSetMb: number;
+  webViewTotalMb: number;
+  totalMb: number;
+  webViewProcessCount: number;
+  systemMemoryLoadPercent: number;
+  warmSessionCount: number;
+  suspendedSessionCount: number;
+}
+
 export interface SystemState {
   monitors: MonitorDescriptor[];
   currentMonitor: MonitorDescriptor | null;
